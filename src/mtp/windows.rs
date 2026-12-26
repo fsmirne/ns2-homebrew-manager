@@ -230,6 +230,18 @@ pub fn list_devices() -> Result<Vec<MtpDeviceInfo>> {
             if dev_id.is_empty() {
                 continue;
             }
+            // WPD also enumerates regular mounted Windows drives / mass-storage volumes
+            // via the WPD File System Driver (`\\?\swd#wpdbusenum#...`, `usbstor#`, `storage#volume`).
+            // Exclude those here since they belong in the SD Card Sync panel, not MTP.
+            let dev_id_lower = dev_id.to_lowercase();
+            if dev_id_lower.contains("swd#wpdbusenum")
+                || dev_id_lower.contains("usbstor#")
+                || dev_id_lower.contains("storage#volume")
+                || dev_id_lower.starts_with(r"\\?\volume")
+                || dev_id_lower.contains("umb#2&")
+            {
+                continue;
+            }
             let dev_id_w = to_wide(&dev_id);
 
             let friendly = {

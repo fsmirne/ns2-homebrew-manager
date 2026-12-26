@@ -263,11 +263,14 @@ h3 { margin: 0; font-size: 1rem; }
   align-items: center;
   gap: 16px;
 }
-.lib-row > div {
+.lib-row > div:first-child {
   min-width: 0;
   flex: 1;
 }
-.lib-row > .btn {
+.lib-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
   flex-shrink: 0;
 }
 .lib-files {

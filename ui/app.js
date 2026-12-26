@@ -303,17 +303,25 @@ async function loadLibrary() {
     wrap.innerHTML = `<p class="muted">No homebrew installed in your library yet. Browse the Homebrew Store or drop an .nro/.zip above.</p>`;
     return;
   }
-  wrap.innerHTML = state.installed.map((app) => `
-    <div class="lib-row">
-      <div>
-        <strong>${escapeHtml(app.name)}</strong>
-        <span class="badge">${escapeHtml(app.version)}</span>
-        <span class="badge">${escapeHtml(app.category)}</span>
-        <div class="lib-files">${(app.files || []).slice(0, 4).map(escapeHtml).join(', ')}${(app.files || []).length > 4 ? ` (+${app.files.length - 4} more)` : ''}</div>
+  wrap.innerHTML = state.installed.map((app) => {
+    const srcBtn = app.source
+      ? `<a class="btn btn-ghost btn-sm" href="${escapeHtml(app.source)}" target="_blank" rel="noopener">Source</a>`
+      : '';
+    return `
+      <div class="lib-row">
+        <div>
+          <strong>${escapeHtml(app.name)}</strong>
+          <span class="badge">${escapeHtml(app.version)}</span>
+          <span class="badge">${escapeHtml(app.category)}</span>
+          <div class="lib-files">${(app.files || []).slice(0, 4).map(escapeHtml).join(', ')}${(app.files || []).length > 4 ? ` (+${app.files.length - 4} more)` : ''}</div>
+        </div>
+        <div class="lib-actions">
+          ${srcBtn}
+          <button class="btn btn-danger btn-sm" onclick="uninstallApp('${escapeHtml(app.id)}', this)">Uninstall</button>
+        </div>
       </div>
-      <button class="btn btn-danger btn-sm" onclick="uninstallApp('${escapeHtml(app.id)}', this)">Uninstall</button>
-    </div>
-  `).join('');
+    `;
+  }).join('');
 }
 
 async function uploadFile(file) {
@@ -328,6 +336,17 @@ async function uploadFile(file) {
   }
 }
 
+function updateSdSyncButtons() {
+  const hasPath = $('sd-path-input').value.trim().length > 0;
+  $('btn-sd-preview').disabled = !hasPath;
+  $('btn-sd-sync').disabled = !hasPath;
+}
+
+function selectDrivePath(path) {
+  $('sd-path-input').value = path;
+  updateSdSyncButtons();
+}
+
 async function scanDrives() {
   const wrap = $('detected-drives');
   wrap.innerHTML = `<span class="muted">Scanning drives...</span>`;
@@ -339,7 +358,7 @@ async function scanDrives() {
       return;
     }
     wrap.innerHTML = drives.map((d) => `
-      <div class="drive-item" onclick="$('sd-path-input').value = '${escapeHtml(d.path.replace(/\\/g, '\\\\'))}'">
+      <div class="drive-item" onclick="selectDrivePath('${escapeHtml(d.path.replace(/\\/g, '\\\\'))}')">
         <div>
           <strong>${escapeHtml(d.label)}</strong> <code>${escapeHtml(d.path)}</code>
         </div>
@@ -371,9 +390,15 @@ async function runSdSync(dryRun) {
   }
 }
 
+function setMtpSyncEnabled(enabled) {
+  $('btn-mtp-preview').disabled = !enabled;
+  $('btn-mtp-sync').disabled = !enabled;
+}
+
 async function scanMtp() {
   const devSel = $('mtp-device-select');
   const stoSel = $('mtp-storage-select');
+  setMtpSyncEnabled(false);
   devSel.innerHTML = `<option value="">Scanning MTP devices...</option>`;
   try {
     const data = await api('/api/mtp/devices');
@@ -382,6 +407,7 @@ async function scanMtp() {
       devSel.innerHTML = `<option value="">No MTP devices found — launch Kai-MTP / OunceMTP on Switch 2</option>`;
       stoSel.innerHTML = `<option value="">No storage</option>`;
       $('mtp-browser').classList.add('hidden');
+      setMtpSyncEnabled(false);
       return;
     }
     devSel.innerHTML = state.mtpDevices.map((d, i) =>
@@ -390,6 +416,7 @@ async function scanMtp() {
     populateMtpStorages(0);
     toast(`Found ${state.mtpDevices.length} MTP device(s)`);
   } catch (e) {
+    setMtpSyncEnabled(false);
     toast(e.message, true);
   }
 }
@@ -400,6 +427,7 @@ function populateMtpStorages(devIndex) {
   if (!dev || !dev.storages.length) {
     stoSel.innerHTML = `<option value="">No storages exposed by device</option>`;
     $('mtp-browser').classList.add('hidden');
+    setMtpSyncEnabled(false);
     return;
   }
   stoSel.innerHTML = dev.storages.map((s) => {
@@ -407,6 +435,7 @@ function populateMtpStorages(devIndex) {
     return `<option value="${escapeHtml(s.id)}">${escapeHtml(s.name)}${cap}</option>`;
   }).join('');
   $('mtp-browser').classList.remove('hidden');
+  setMtpSyncEnabled(true);
   browseMtpRoot();
 }
 
@@ -452,6 +481,7 @@ async function loadConfig() {
   $('cfg-library-dir').value = cfg.library_dir || '';
   $('cfg-sd-dir').value = cfg.sd_target_dir || '';
   $('sd-path-input').value = cfg.sd_target_dir || '';
+  updateSdSyncButtons();
   $('cfg-direct-sd').checked = !!cfg.direct_sd_mode;
   $('cfg-prune').checked = !!cfg.prune_uninstalled_on_sync;
   renderSources();
@@ -483,6 +513,7 @@ async function saveConfig() {
     body: JSON.stringify(state.config),
   });
   $('sd-path-input').value = state.config.sd_target_dir;
+  updateSdSyncButtons();
   toast('Settings saved');
   await loadStatus();
 }
@@ -564,6 +595,7 @@ window.addEventListener('DOMContentLoaded', async () => {
     if (e.dataTransfer.files[0]) uploadFile(e.dataTransfer.files[0]);
   });
 
+  $('sd-path-input').addEventListener('input', updateSdSyncButtons);
   $('btn-scan-drives').addEventListener('click', scanDrives);
   $('btn-sd-preview').addEventListener('click', () => runSdSync(true));
   $('btn-sd-sync').addEventListener('click', () => runSdSync(false));
