@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NS2 Homebrew Manager</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">
+          <span class="joy-l"></span>
+          <span class="joy-r"></span>
+        </div>
+        <div>
+          <h1>NS2 Homebrew Manager</h1>
+          <p class="subtitle" id="status-path">Loading library...</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <div class="stat-pill" id="stat-installed">0 Installed</div>
+        <button class="btn btn-accent hidden" id="btn-update-all">Update All (0)</button>
+        <button class="btn btn-ghost" id="btn-refresh-store">Refresh Store</button>
+      </div>
+    </header>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="store">Homebrew Store</button>
+      <button class="tab" data-tab="library">My Library</button>
+      <button class="tab" data-tab="sync">Sync (SD / MTP)</button>
+      <button class="tab" data-tab="settings">Repositories &amp; Settings</button>
+    </nav>
+
+    <main class="content">
+      <!-- STORE TAB -->
+      <section id="tab-store" class="tab-panel active">
+        <div class="toolbar">
+          <input type="search" id="store-search" class="input search-input" placeholder="Search Switch 2 homebrew, author, category..." />
+          <select id="store-filter-status" class="select">
+            <option value="all">All Apps</option>
+            <option value="installed">Installed</option>
+            <option value="updates">Updates Available</option>
+            <option value="not_installed">Not Installed</option>
+          </select>
+        </div>
+        <div class="category-pills" id="category-pills"></div>
+        <div id="catalog-banner" class="banner hidden"></div>
+        <div class="card-grid" id="store-grid"></div>
+      </section>
+
+      <!-- LIBRARY TAB -->
+      <section id="tab-library" class="tab-panel">
+        <div class="panel-header">
+          <div>
+            <h2>Managed PC Library</h2>
+            <p class="muted">Files staged here mirror your Nintendo Switch 2 microSD layout (<code>switch/</code>, <code>kaihen/</code>, etc.).</p>
+          </div>
+          <label class="btn btn-primary upload-label">
+            Import .nro / .zip
+            <input type="file" id="upload-input" accept=".nro,.zip,.ovl" hidden />
+          </label>
+        </div>
+        <div id="dropzone" class="dropzone">
+          Drag &amp; drop any <strong>.nro</strong>, <strong>.zip</strong>, or <strong>.ovl</strong> here to import into your Switch 2 library
+        </div>
+        <div id="library-list" class="library-list"></div>
+      </section>
+
+      <!-- SYNC TAB -->
+      <section id="tab-sync" class="tab-panel">
+        <div class="sync-grid">
+          <!-- MTP Card -->
+          <div class="panel-card">
+            <div class="card-head">
+              <div>
+                <h2>USB MTP Sync (No SD Removal)</h2>
+                <p class="muted">Connect your Switch 2 via USB-C running <strong>Kai-MTP</strong>, <strong>OunceMTP</strong>, or <strong>NS2xUSBDirect</strong>.</p>
+              </div>
+              <button class="btn btn-ghost" id="btn-scan-mtp">Scan MTP</button>
+            </div>
+
+            <div class="form-group">
+              <label for="mtp-device-select">MTP Device</label>
+              <select id="mtp-device-select" class="select full">
+                <option value="">Click "Scan MTP" to detect connected Switch 2...</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label for="mtp-storage-select">Storage Volume</label>
+              <select id="mtp-storage-select" class="select full">
+                <option value="">No storage selected</option>
+              </select>
+            </div>
+
+            <div class="btn-row">
+              <button class="btn btn-ghost" id="btn-mtp-preview">Preview Sync</button>
+              <button class="btn btn-primary" id="btn-mtp-sync">Sync to Switch 2 (MTP)</button>
+            </div>
+
+            <div id="mtp-browser" class="mtp-browser hidden">
+              <div class="mtp-browser-head">
+                <span class="muted">MTP Storage Contents</span>
+                <button class="btn btn-sm btn-ghost" id="btn-mtp-browse">Refresh Files</button>
+              </div>
+              <ul id="mtp-entries" class="entry-list"></ul>
+            </div>
+          </div>
+
+          <!-- SD Card Card -->
+          <div class="panel-card">
+            <div class="card-head">
+              <div>
+                <h2>microSD Card Sync</h2>
+                <p class="muted">Insert your Switch 2 microSD card into your PC and sync directly to its root directory.</p>
+              </div>
+              <button class="btn btn-ghost" id="btn-scan-drives">Detect Drives</button>
+            </div>
+
+            <div class="form-group">
+              <label>Detected Removable Drives</label>
+              <div id="detected-drives" class="drive-list"></div>
+            </div>
+
+            <div class="form-group">
+              <label for="sd-path-input">Target SD Card Directory</label>
+              <input type="text" id="sd-path-input" class="input full" placeholder="e.g. E:\ or /Volumes/SWITCH2SD" />
+            </div>
+
+            <div class="btn-row">
+              <button class="btn btn-ghost" id="btn-sd-preview">Preview Sync</button>
+              <button class="btn btn-primary" id="btn-sd-sync">Sync to SD Card</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Live Progress Console -->
+        <div class="panel-card log-card">
+          <div class="card-head">
+            <h3>Activity &amp; Sync Progress</h3>
+            <button class="btn btn-sm btn-ghost" id="btn-clear-log">Clear</button>
+          </div>
+          <div class="progress-wrap hidden" id="progress-wrap">
+            <div class="progress-bar" id="progress-bar"></div>
+          </div>
+          <pre id="activity-log" class="activity-log">Ready.</pre>
+        </div>
+      </section>
+
+      <!-- SETTINGS TAB -->
+      <section id="tab-settings" class="tab-panel">
+        <div class="panel-card">
+          <h2>General Settings</h2>
+          <div class="form-group">
+            <label>Local Library Directory</label>
+            <input type="text" id="cfg-library-dir" class="input full" disabled />
+          </div>
+          <div class="form-group">
+            <label for="cfg-sd-dir">Default SD Card Target Path</label>
+            <input type="text" id="cfg-sd-dir" class="input full" placeholder="e.g. E:\" />
+          </div>
+          <label class="checkbox-row">
+            <input type="checkbox" id="cfg-direct-sd" />
+            <span><strong>Direct SD Mode</strong> — install/uninstall directly inside the target SD card directory instead of staging in the PC library</span>
+          </label>
+          <label class="checkbox-row">
+            <input type="checkbox" id="cfg-prune" />
+            <span><strong>Prune uninstalled homebrew on sync</strong> — removes files previously installed by this manager when uninstalled (never touches saves or unmanaged folders)</span>
+          </label>
+          <div class="btn-row">
+            <button class="btn btn-primary" id="btn-save-settings">Save Settings</button>
+          </div>
+        </div>
+
+        <div class="panel-card" style="margin-top: 18px;">
+          <div class="card-head">
+            <div>
+              <h2>Homebrew Store Repositories</h2>
+              <p class="muted">Add custom third-party Switch 2 store JSON URLs or local JSON files.</p>
+            </div>
+          </div>
+          <div id="sources-list" class="sources-list"></div>
+          <div class="add-source-row">
+            <input type="text" id="new-source-name" class="input" placeholder="Repository Name" />
+            <input type="text" id="new-source-url" class="input" placeholder="https://example.com/catalog.json" />
+            <button class="btn btn-primary" id="btn-add-source">Add Repo</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
