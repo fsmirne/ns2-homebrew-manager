@@ -62,6 +62,9 @@ function initSSE() {
     try {
       const data = JSON.parse(ev.data);
       appendLog(data.message);
+      if (data.kind === 'self_update_available') {
+        loadStatus();
+      }
       if (data.current && data.total) {
         $('progress-wrap').classList.remove('hidden');
         const pct = Math.min(100, Math.round((data.current / data.total) * 100));
@@ -77,8 +80,25 @@ function initSSE() {
 async function loadStatus() {
   const s = await api('/api/status');
   const modeLabel = s.direct_sd_mode ? 'Direct SD Mode' : 'PC Library';
-  $('status-path').textContent = `${modeLabel}: ${s.active_sd_root}`;
+  $('status-path').textContent = `v${s.version} • ${modeLabel}: ${s.active_sd_root}`;
   $('stat-installed').textContent = `${s.installed_count} Installed`;
+
+  const selfUpdBtn = $('btn-self-update');
+  const su = s.self_update;
+  if (su && su.staged) {
+    selfUpdBtn.textContent = `Restart to apply ${su.latest_version}`;
+    selfUpdBtn.title = `NS2 Homebrew Manager ${su.latest_version} is installed — restart the app to apply`;
+    selfUpdBtn.classList.remove('hidden');
+    selfUpdBtn.classList.add('staged');
+    selfUpdBtn.disabled = true;
+  } else if (su && su.available) {
+    selfUpdBtn.textContent = `Update Manager (${su.latest_version})`;
+    selfUpdBtn.title = `Click to update NS2 Homebrew Manager from v${s.version} to ${su.latest_version}`;
+    selfUpdBtn.classList.remove('hidden', 'staged');
+    selfUpdBtn.disabled = false;
+  } else {
+    selfUpdBtn.classList.add('hidden');
+  }
 
   const updBtn = $('btn-update-all');
   if (s.updates_available > 0) {
@@ -589,6 +609,23 @@ window.addEventListener('DOMContentLoaded', async () => {
   $('store-search').addEventListener('input', renderStore);
   $('store-filter-status').addEventListener('change', renderStore);
   $('btn-refresh-store').addEventListener('click', refreshStore);
+  $('btn-self-update').addEventListener('click', async () => {
+    const btn = $('btn-self-update');
+    const prev = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = 'Updating Manager...';
+    try {
+      const res = await api('/api/self-update', { method: 'POST' });
+      const ver = (res.self_update && res.self_update.latest_version) || 'new version';
+      toast(`Updated to ${ver} — restart NS2 Homebrew Manager to apply`);
+      await loadStatus();
+    } catch (e) {
+      toast(e.message, true);
+      btn.disabled = false;
+      btn.textContent = prev;
+    }
+  });
+
   $('btn-update-all').addEventListener('click', async () => {
     const btn = $('btn-update-all');
     btn.disabled = true;

@@ -3,6 +3,7 @@ use crate::config;
 use crate::library;
 use crate::models::{AppConfig, CatalogApp, ProgressEvent};
 use crate::mtp;
+use crate::self_update::{self, SelfUpdateInfo};
 use crate::sync_sd;
 use axum::{
     extract::{Multipart, Query, State},
@@ -20,7 +21,7 @@ use serde_json::json;
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::{broadcast, Mutex, RwLock};
 use tokio_stream::{wrappers::BroadcastStream, StreamExt as _};
 
 const UI_HTML: &str = include_str!("../ui/index.html");
@@ -33,6 +34,8 @@ pub struct SharedState {
     pub catalog_apps: RwLock<Vec<CatalogApp>>,
     pub catalog_updated_at: RwLock<String>,
     pub catalog_errors: RwLock<Vec<String>>,
+    pub self_update: RwLock<SelfUpdateInfo>,
+    pub self_update_lock: Mutex<()>,
     pub client: reqwest::Client,
     pub events_tx: broadcast::Sender<ProgressEvent>,
 }
@@ -56,6 +59,7 @@ pub fn build_router(state: Arc<SharedState>) -> Router {
         .route("/api/mtp/browse", get(api_mtp_browse))
         .route("/api/sync/mtp", post(api_sync_mtp))
         .route("/api/config", get(api_get_config).post(api_save_config))
+        .route("/api/self-update", post(api_self_update))
         .route("/api/events", get(api_events))
         .with_state(state)
 }
@@ -96,6 +100,7 @@ async fn api_status(State(st): State<Arc<SharedState>>) -> Json<serde_json::Valu
         "updates_available": updates_count,
         "catalog_updated_at": *st.catalog_updated_at.read().await,
         "catalog_errors": *st.catalog_errors.read().await,
+        "self_update": *st.self_update.read().await,
     }))
 }
 
@@ -428,6 +433,43 @@ async fn api_save_config(
     })?;
     *st.config.write().await = new_cfg.clone();
     Ok(Json(new_cfg))
+}
+
+async fn api_self_update(
+    State(st): State<Arc<SharedState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let _guard = st.self_update_lock.try_lock().map_err(|_| {
+        (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "Self-update is already in progress" })),
+        )
+    })?;
+
+    {
+        let current = st.self_update.read().await;
+        if current.staged {
+            return Ok(Json(json!({
+                "ok": true,
+                "restart_required": true,
+                "self_update": *current,
+            })));
+        }
+    }
+
+    match self_update::perform_self_update(&st.client, &st.events_tx).await {
+        Ok(info) => {
+            *st.self_update.write().await = info.clone();
+            Ok(Json(json!({
+                "ok": true,
+                "restart_required": true,
+                "self_update": info,
+            })))
+        }
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )),
+    }
 }
 
 async fn api_events(

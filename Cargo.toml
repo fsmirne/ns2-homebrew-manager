@@ -1,6 +1,6 @@
 [package]
 name = "ns2-homebrew-manager"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "PC Homebrew Manager & Automated Store for Nintendo Switch 2 (SD Card + MTP)"
 license = "MIT"

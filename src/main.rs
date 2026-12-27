@@ -4,6 +4,7 @@ mod config;
 mod library;
 mod models;
 mod mtp;
+mod self_update;
 mod sync_sd;
 
 use anyhow::Result;
@@ -11,7 +12,7 @@ use clap::Parser;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::{broadcast, Mutex, RwLock};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
@@ -61,6 +62,7 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    self_update::cleanup_old_binary();
     std::fs::create_dir_all(&cli.library_dir)?;
     let library_dir = clean_display_path(
         std::fs::canonicalize(&cli.library_dir).unwrap_or(cli.library_dir),
@@ -81,6 +83,11 @@ async fn main() -> Result<()> {
         catalog_apps: RwLock::new(cached_cat.apps),
         catalog_updated_at: RwLock::new(cached_cat.updated_at),
         catalog_errors: RwLock::new(Vec::new()),
+        self_update: RwLock::new(self_update::SelfUpdateInfo {
+            current_version: self_update::current_version().to_string(),
+            ..Default::default()
+        }),
+        self_update_lock: Mutex::new(()),
         client,
         events_tx,
     });
@@ -93,6 +100,28 @@ async fn main() -> Result<()> {
         *bg_state.catalog_apps.write().await = res.apps;
         *bg_state.catalog_updated_at.write().await = res.updated_at;
         *bg_state.catalog_errors.write().await = res.errors;
+    });
+
+    // Background check for NS2 Homebrew Manager self-update
+    let upd_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        if let Ok(info) = self_update::check_latest_release(&upd_state.client).await {
+            let mut slot = upd_state.self_update.write().await;
+            if !slot.staged {
+                let notify = info.available;
+                let latest = info.latest_version.clone();
+                *slot = info;
+                drop(slot);
+                if notify {
+                    let _ = upd_state.events_tx.send(models::ProgressEvent {
+                        kind: "self_update_available".to_string(),
+                        message: format!("NS2 Homebrew Manager {} is available.", latest),
+                        current: None,
+                        total: None,
+                    });
+                }
+            }
+        }
     });
 
     let app = api::build_router(state);
