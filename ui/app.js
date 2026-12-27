@@ -144,10 +144,11 @@ function renderStore() {
     }
   }
 
-  // Sort variants inside each group: official (non-fork) first, then newest date
+  // Sort variants inside each group: Official Stable -> Official Pre-release -> Fork Stable -> Fork Pre-release, then newest date
+  const variantRank = (v) => (v.is_fork ? 2 : 0) + (v.is_prerelease ? 1 : 0);
   for (const g of groups) {
     if (g.variants.length > 1) {
-      g.variants.sort((a, b) => Number(!!a.is_fork) - Number(!!b.is_fork) || (b.last_update || '').localeCompare(a.last_update || ''));
+      g.variants.sort((a, b) => variantRank(a) - variantRank(b) || (b.last_update || '').localeCompare(a.last_update || ''));
     }
   }
 
@@ -182,22 +183,37 @@ function renderStore() {
       const chosenId = state.selectedVariants[g.groupKey];
       app = g.variants.find((v) => v.id === chosenId)
         || g.variants.find((v) => v.installed)
+        || g.variants.find((v) => !v.is_fork && !v.is_prerelease)
         || g.variants.find((v) => !v.is_fork)
         || g.variants[0];
     }
 
     const baseTitle = isGrouped
-      ? (g.variants.find((v) => !v.is_fork)?.name || app.name)
+      ? (g.variants.find((v) => !v.is_fork && !v.is_prerelease)?.name
+         || g.variants.find((v) => !v.is_fork)?.name
+         || app.name)
       : app.name;
     const initials = (baseTitle || '?').slice(0, 2).toUpperCase();
     const iconHtml = app.icon_url
       ? `<img class="app-icon" src="${escapeHtml(app.icon_url)}" alt="" onerror="this.style.display='none'" />`
       : `<div class="app-icon">${escapeHtml(initials)}</div>`;
 
+    const hasForks = g.variants.some((v) => v.is_fork);
+    const hasPrereleases = g.variants.some((v) => v.is_prerelease);
+
     let badgeHtml = `<span class="badge">${escapeHtml(app.category || 'Uncategorized')}</span>`;
     badgeHtml += `<span class="badge">${escapeHtml(app.version || 'latest')}</span>`;
+    if (app.is_prerelease) {
+      badgeHtml += `<span class="badge badge-prerelease">Pre-release</span>`;
+    }
     if (isGrouped) {
-      badgeHtml += `<span class="badge badge-variants">${g.variants.length} forks/variants</span>`;
+      let groupBadge = `${g.variants.length} forks/variants`;
+      if (hasForks && hasPrereleases) {
+        groupBadge = `${g.variants.length} releases & forks`;
+      } else if (hasPrereleases) {
+        groupBadge = 'Pre-release available';
+      }
+      badgeHtml += `<span class="badge badge-variants">${groupBadge}</span>`;
     }
     if (app.size) badgeHtml += `<span class="badge">${formatBytes(app.size)}</span>`;
     if (app.update_available) {
@@ -208,15 +224,19 @@ function renderStore() {
 
     let variantPickerHtml = '';
     if (isGrouped) {
+      const pickerLabel = hasForks ? 'Select Release / Fork' : 'Select Version';
       const opts = g.variants.map((v) => {
-        const tag = v.is_fork ? 'Fork' : 'Official';
+        const tag = v.is_fork
+          ? (v.is_prerelease ? 'Fork (Pre-release)' : 'Fork')
+          : (v.is_prerelease ? 'Pre-release' : 'Official');
+        const cleanName = (v.name || '').replace(/\s*\(Pre-release\)\s*$/i, '');
         const suffix = v.update_available ? ' [Update]' : (v.installed ? ' [Installed]' : '');
-        const label = `${tag}: ${v.name} (${v.version || 'latest'})${suffix}`;
+        const label = `${tag}: ${cleanName} (${v.version || 'latest'})${suffix}`;
         return `<option value="${escapeHtml(v.id)}" ${v.id === app.id ? 'selected' : ''}>${escapeHtml(label)}</option>`;
       }).join('');
       variantPickerHtml = `
         <div class="variant-picker">
-          <label>Select Release / Fork</label>
+          <label>${pickerLabel}</label>
           <select class="variant-select" onchange="selectVariant('${escapeHtml(g.groupKey)}', this.value)">
             ${opts}
           </select>
@@ -312,6 +332,7 @@ async function loadLibrary() {
         <div>
           <strong>${escapeHtml(app.name)}</strong>
           <span class="badge">${escapeHtml(app.version)}</span>
+          ${app.is_prerelease ? '<span class="badge badge-prerelease">Pre-release</span>' : ''}
           <span class="badge">${escapeHtml(app.category)}</span>
           <div class="lib-files">${(app.files || []).slice(0, 4).map(escapeHtml).join(', ')}${(app.files || []).length > 4 ? ` (+${app.files.length - 4} more)` : ''}</div>
         </div>

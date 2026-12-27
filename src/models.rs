@@ -72,6 +72,8 @@ pub struct CatalogApp {
     #[serde(default)]
     pub is_fork: bool,
     #[serde(default)]
+    pub is_prerelease: bool,
+    #[serde(default)]
     pub upstream_repo: String,
     #[serde(default)]
     pub size: u64,
@@ -124,6 +126,8 @@ pub struct InstalledApp {
     pub install_type: String,
     #[serde(default)]
     pub exclusive_group: String,
+    #[serde(default)]
+    pub is_prerelease: bool,
     pub installed_at: String,
     /// Relative paths inside the SD root (e.g. "switch/jksv-ns2/JKSV-NS2.nro")
     #[serde(default)]

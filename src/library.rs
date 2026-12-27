@@ -211,6 +211,7 @@ pub async fn install_catalog_app(
         source_id: app.source_id.clone(),
         install_type: app.install_type.clone(),
         exclusive_group: app.exclusive_group.clone(),
+        is_prerelease: app.is_prerelease,
         installed_at: Utc::now().to_rfc3339(),
         files: installed_files,
     };
@@ -289,6 +290,7 @@ pub fn install_local_upload(
         source_id: "local".to_string(),
         install_type: install_type.to_string(),
         exclusive_group: String::new(),
+        is_prerelease: false,
         installed_at: Utc::now().to_rfc3339(),
         files,
     };
