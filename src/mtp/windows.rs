@@ -462,7 +462,9 @@ impl MtpDirCache {
                 continue;
             }
 
-            let found_id = {
+            let found_id = if cur_id.starts_with("__dry_run__") {
+                None
+            } else {
                 let kids = self.get_children(content, props, &cur_id)?;
                 kids.get(&part.to_lowercase()).filter(|e| e.is_dir).map(|e| e.id.clone())
             };
@@ -639,11 +641,16 @@ pub fn sync_to_mtp(
         }
     }
 
+    let err_suffix = if errors.is_empty() {
+        String::new()
+    } else {
+        format!(", {} errors", errors.len())
+    };
     let _ = tx.send(ProgressEvent {
         kind: "sync_done".to_string(),
         message: format!(
-            "MTP Sync complete: {} transferred, {} unchanged, {} removed",
-            copied, skipped, deleted
+            "MTP Sync complete: {} transferred, {} unchanged, {} removed{}",
+            copied, skipped, deleted, err_suffix
         ),
         current: Some(total),
         total: Some(total),

@@ -159,6 +159,8 @@ pub async fn install_catalog_app(
         safe_filename,
         &app.id,
         &app.install_type,
+        &app.install_dir,
+        &app.release_notes,
         sd_root,
     )?;
 
@@ -268,7 +270,7 @@ pub fn install_local_upload(
         "nro"
     };
 
-    let files = install_artifact_to_sd(&tmp_file, safe_name, &id, install_type, sd_root)?;
+    let files = install_artifact_to_sd(&tmp_file, safe_name, &id, install_type, "", "", sd_root)?;
     let _ = fs::remove_file(&tmp_file);
 
     let mut state = load_state(library_dir)?;
@@ -348,24 +350,137 @@ pub fn uninstall_app(
     Ok(())
 }
 
+/// Normalize an explicit SD-relative install directory (e.g. `sdmc:/switch/abreloaded/` -> `switch/abreloaded`).
+fn normalize_install_dir(raw: &str) -> Option<PathBuf> {
+    let mut s = raw.trim();
+    for prefix in ["sdmc:/", "sdmc:\\", "sd:/", "sd:\\", "SDMC:/", "SD:/"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest;
+            break;
+        }
+    }
+    let s = s.trim_start_matches(['/', '\\']).trim_end_matches(['/', '\\']);
+    if s.is_empty() {
+        return None;
+    }
+    sanitize_rel_path(Path::new(s))
+}
+
+/// Detect an explicit `switch/<folder>/` target directory mentioned in release notes
+/// (e.g. `sdmc:/switch/abreloaded/` or `switch/openrct2/openrct2.nro`).
+fn detect_switch_dir_from_notes(notes: &str) -> Option<PathBuf> {
+    let bytes = notes.as_bytes();
+    let needle = b"switch/";
+    if bytes.len() < needle.len() {
+        return None;
+    }
+
+    let mut i = 0;
+    while i + needle.len() <= bytes.len() {
+        let matched = bytes[i..i + needle.len()]
+            .iter()
+            .zip(needle.iter())
+            .all(|(a, b)| a.to_ascii_lowercase() == *b);
+
+        if matched {
+            let valid_boundary = i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b'/' | b'\\' | b':' | b' ' | b'\t' | b'\n' | b'\r' | b'`' | b'"' | b'\'' | b'('
+                );
+
+            // Skip matches inside URLs like https://github.com/user/switch/blob/...
+            let mut token_start = i;
+            while token_start > 0
+                && !matches!(
+                    bytes[token_start - 1],
+                    b' ' | b'\t' | b'\n' | b'\r' | b'`' | b'"' | b'\'' | b'(' | b'['
+                )
+            {
+                token_start -= 1;
+            }
+            let token_prefix = &notes[token_start..i];
+            let in_url = token_prefix.starts_with("http://") || token_prefix.starts_with("https://");
+
+            if valid_boundary && !in_url {
+                let seg_start = i + needle.len();
+                let mut seg_end = seg_start;
+                while seg_end < bytes.len() {
+                    let c = bytes[seg_end];
+                    if c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.') {
+                        seg_end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let followed_by_slash =
+                    seg_end < bytes.len() && matches!(bytes[seg_end], b'/' | b'\\');
+                if followed_by_slash && seg_end > seg_start {
+                    let seg = &notes[seg_start..seg_end];
+                    let seg_lower = seg.to_ascii_lowercase();
+                    let is_generic = seg.starts_with('.')
+                        || seg_lower == "apps"
+                        || seg_lower.ends_with(".nro")
+                        || seg_lower.ends_with(".ovl")
+                        || seg_lower.ends_with(".zip");
+                    if !is_generic {
+                        if let Some(clean) = sanitize_rel_path(Path::new(&format!("switch/{}", seg))) {
+                            return Some(clean);
+                        }
+                    }
+                }
+            }
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Resolve the SD-relative target directory for an app when it does not extract directly to SD root.
+fn resolve_install_dir(
+    app_id: &str,
+    filename: &str,
+    install_dir: &str,
+    release_notes: &str,
+) -> PathBuf {
+    if let Some(explicit) = normalize_install_dir(install_dir) {
+        return explicit;
+    }
+
+    let lower = filename.to_lowercase();
+    if lower.ends_with(".ovl") {
+        return PathBuf::from("switch").join(".overlays");
+    }
+
+    if lower.ends_with(".nro") {
+        if let Some(detected) = detect_switch_dir_from_notes(release_notes) {
+            return detected;
+        }
+    }
+
+    let base_id = app_id.strip_suffix("-prerelease").unwrap_or(app_id);
+    PathBuf::from("switch").join(base_id)
+}
+
 /// Extracts a `.zip` or places an `.nro` into the proper Nintendo Switch 2 SD card hierarchy.
 fn install_artifact_to_sd(
     artifact_path: &Path,
     filename: &str,
     app_id: &str,
     install_type: &str,
+    install_dir: &str,
+    release_notes: &str,
     sd_root: &Path,
 ) -> Result<Vec<String>> {
     fs::create_dir_all(sd_root)?;
     let lower = filename.to_lowercase();
     let mut installed_files = Vec::new();
+    let default_target_dir = resolve_install_dir(app_id, filename, install_dir, release_notes);
 
     if lower.ends_with(".nro") || lower.ends_with(".ovl") {
-        let rel = if lower.ends_with(".ovl") {
-            PathBuf::from("switch").join(".overlays").join(filename)
-        } else {
-            PathBuf::from("switch").join(app_id).join(filename)
-        };
+        let rel = default_target_dir.join(filename);
         let dest = sd_root.join(&rel);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
@@ -533,7 +648,7 @@ fn install_artifact_to_sd(
             let target_rel = if has_sd_root_layout {
                 rel
             } else {
-                PathBuf::from("switch").join(app_id).join(rel)
+                default_target_dir.join(rel)
             };
 
             let dest = sd_root.join(&target_rel);
@@ -548,8 +663,8 @@ fn install_artifact_to_sd(
         return Ok(installed_files);
     }
 
-    // Fallback: place into switch/<app_id>/
-    let rel = PathBuf::from("switch").join(app_id).join(filename);
+    // Fallback: place into resolved install directory
+    let rel = default_target_dir.join(filename);
     let dest = sd_root.join(&rel);
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
@@ -557,4 +672,79 @@ fn install_artifact_to_sd(
     fs::copy(artifact_path, &dest)?;
     installed_files.push(rel_to_unix_string(&rel));
     Ok(installed_files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_explicit_install_dir() {
+        assert_eq!(
+            resolve_install_dir("angry-birds-reloaded", "abreloaded_nx.nro", "switch/abreloaded", ""),
+            PathBuf::from("switch/abreloaded")
+        );
+        assert_eq!(
+            resolve_install_dir("angry-birds-reloaded", "abreloaded_nx.nro", "sdmc:/switch/abreloaded/", ""),
+            PathBuf::from("switch/abreloaded")
+        );
+        // Rejects path traversal
+        assert_eq!(
+            resolve_install_dir("bad", "app.nro", "../escape", ""),
+            PathBuf::from("switch/bad")
+        );
+    }
+
+    #[test]
+    fn detects_install_dir_from_release_notes() {
+        let ab_notes = "Setup: copy `abreloaded_nx.nro` to `sdmc:/switch/abreloaded/`, together with your own game files.";
+        assert_eq!(
+            resolve_install_dir("angry-birds-reloaded", "abreloaded_nx.nro", "", ab_notes),
+            PathBuf::from("switch/abreloaded")
+        );
+
+        let melee_notes = "### Updating\nReplace the NRO in `sdmc:/switch/melee/`. Your settings carry over.";
+        assert_eq!(
+            resolve_install_dir("super-smash-bros-melee", "melee-switch2-port.nro", "", melee_notes),
+            PathBuf::from("switch/melee")
+        );
+
+        let openrct2_notes = "Copy NRO to switch/openrct2/openrct2.nro\nCopy game files to switch/openrct2/";
+        assert_eq!(
+            resolve_install_dir("openrct2", "openrct2.nro", "", openrct2_notes),
+            PathBuf::from("switch/openrct2")
+        );
+
+        let pksm_notes = "Copy it to `/switch/` on the SD card. It downloads sprites to `/switch/PKSM/assets`. Submodules `core` and `switch/Plutonium`.";
+        assert_eq!(
+            resolve_install_dir("pksm", "PKSM-hen.nro", "", pksm_notes),
+            PathBuf::from("switch/PKSM")
+        );
+
+        // Standalone /switch/<file>.nro falls back to switch/<app_id>
+        let seedswap_notes = "Copy seedswap.nro to `SD:/switch/seedswap.nro` and start kaiHEN.";
+        assert_eq!(
+            resolve_install_dir("seedswap", "seedswap.nro", "", seedswap_notes),
+            PathBuf::from("switch/seedswap")
+        );
+
+        // URLs containing /switch/ are ignored
+        let url_notes = "See https://github.com/user/switch/blob/main/README.md for details.";
+        assert_eq!(
+            resolve_install_dir("my-app", "app.nro", "", url_notes),
+            PathBuf::from("switch/my-app")
+        );
+
+        // Pre-release IDs strip -prerelease suffix
+        assert_eq!(
+            resolve_install_dir("sw2nes-prerelease", "sw2nes.nro", "", ""),
+            PathBuf::from("switch/sw2nes")
+        );
+
+        // Overlays still go to switch/.overlays
+        assert_eq!(
+            resolve_install_dir("ovl-app", "test.ovl", "", ""),
+            PathBuf::from("switch/.overlays")
+        );
+    }
 }

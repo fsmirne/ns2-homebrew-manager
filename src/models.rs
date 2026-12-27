@@ -66,6 +66,8 @@ pub struct CatalogApp {
     #[serde(default = "default_install_type")]
     pub install_type: String,
     #[serde(default)]
+    pub install_dir: String,
+    #[serde(default)]
     pub exclusive_group: String,
     #[serde(default)]
     pub fork_group: String,
