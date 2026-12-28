@@ -38,6 +38,54 @@ function escapeHtml(str) {
   }[c]));
 }
 
+const VALID_SORTS = new Set(['name_asc', 'name_desc', 'updated_desc', 'updated_asc']);
+
+function getSavedSort(key, fallback = 'name_asc') {
+  try {
+    const v = localStorage.getItem(key);
+    return VALID_SORTS.has(v) ? v : fallback;
+  } catch (_) {
+    return fallback;
+  }
+}
+
+function saveSort(key, value) {
+  try {
+    localStorage.setItem(key, value);
+  } catch (_) {}
+}
+
+function parseDateMs(str) {
+  if (!str) return null;
+  const ms = Date.parse(str);
+  return Number.isNaN(ms) ? null : ms;
+}
+
+function compareNames(a, b) {
+  return String(a || '').localeCompare(String(b || ''), undefined, {
+    sensitivity: 'base',
+    numeric: true,
+  });
+}
+
+function compareApps(aName, aDate, bName, bDate, sortMode) {
+  if (sortMode === 'name_desc') {
+    return compareNames(bName, aName);
+  }
+  if (sortMode === 'updated_desc' || sortMode === 'updated_asc') {
+    const msA = parseDateMs(aDate);
+    const msB = parseDateMs(bDate);
+    if (msA === null && msB === null) return compareNames(aName, bName);
+    if (msA === null) return 1;
+    if (msB === null) return -1;
+    if (msA !== msB) {
+      return sortMode === 'updated_desc' ? msB - msA : msA - msB;
+    }
+    return compareNames(aName, bName);
+  }
+  return compareNames(aName, bName);
+}
+
 async function api(path, opts = {}) {
   const res = await fetch(path, opts);
   const data = await res.json().catch(() => ({}));
@@ -125,7 +173,8 @@ async function loadCatalog() {
 }
 
 function renderCategories() {
-  const cats = ['All', ...new Set(state.catalog.map((a) => a.category || 'Uncategorized'))];
+  const uniqueCats = [...new Set(state.catalog.map((a) => a.category || 'Uncategorized'))].sort(compareNames);
+  const cats = ['All', ...uniqueCats];
   const wrap = $('category-pills');
   wrap.innerHTML = '';
   cats.forEach((c) => {
@@ -145,6 +194,7 @@ function selectVariant(groupKey, appId) {
 function renderStore() {
   const q = $('store-search').value.trim().toLowerCase();
   const statusFilter = $('store-filter-status').value;
+  const sortMode = $('store-sort').value;
   const grid = $('store-grid');
 
   // Group apps that share a fork_group into a single card family
@@ -196,7 +246,7 @@ function renderStore() {
     return;
   }
 
-  grid.innerHTML = visibleGroups.map((g) => {
+  const cards = visibleGroups.map((g) => {
     const isGrouped = g.variants.length > 1;
     let app = g.variants[0];
     if (isGrouped) {
@@ -213,6 +263,13 @@ function renderStore() {
          || g.variants.find((v) => !v.is_fork)?.name
          || app.name)
       : app.name;
+
+    return { g, isGrouped, app, baseTitle };
+  });
+
+  cards.sort((a, b) => compareApps(a.baseTitle, a.app.last_update, b.baseTitle, b.app.last_update, sortMode));
+
+  grid.innerHTML = cards.map(({ g, isGrouped, app, baseTitle }) => {
     const initials = (baseTitle || '?').slice(0, 2).toUpperCase();
     const iconHtml = app.icon_url
       ? `<img class="app-icon" src="${escapeHtml(app.icon_url)}" alt="" onerror="this.style.display='none'" />`
@@ -338,14 +395,25 @@ async function uninstallApp(id, btn) {
 async function loadLibrary() {
   const data = await api('/api/installed');
   state.installed = data.apps || [];
+  renderLibrary();
+}
+
+function renderLibrary() {
   const wrap = $('library-list');
   if (!state.installed.length) {
     wrap.innerHTML = `<p class="muted">No homebrew installed in your library yet. Browse the Homebrew Store or drop an .nro/.zip above.</p>`;
     return;
   }
-  wrap.innerHTML = state.installed.map((app) => {
+  const sortMode = $('library-sort').value;
+  const sorted = [...state.installed].sort((a, b) =>
+    compareApps(a.name, a.last_update || a.installed_at, b.name, b.last_update || b.installed_at, sortMode)
+  );
+  wrap.innerHTML = sorted.map((app) => {
     const srcBtn = app.source
       ? `<a class="btn btn-ghost btn-sm" href="${escapeHtml(app.source)}" target="_blank" rel="noopener">Source</a>`
+      : '';
+    const updatedBadge = app.last_update
+      ? `<span class="badge">Updated ${escapeHtml(app.last_update)}</span>`
       : '';
     return `
       <div class="lib-row">
@@ -354,6 +422,7 @@ async function loadLibrary() {
           <span class="badge">${escapeHtml(app.version)}</span>
           ${app.is_prerelease ? '<span class="badge badge-prerelease">Pre-release</span>' : ''}
           <span class="badge">${escapeHtml(app.category)}</span>
+          ${updatedBadge}
           <div class="lib-files">${(app.files || []).slice(0, 4).map(escapeHtml).join(', ')}${(app.files || []).length > 4 ? ` (+${app.files.length - 4} more)` : ''}</div>
         </div>
         <div class="lib-actions">
@@ -606,8 +675,19 @@ window.addEventListener('DOMContentLoaded', async () => {
   initTabs();
   initSSE();
 
+  $('store-sort').value = getSavedSort('ns2_store_sort', 'name_asc');
+  $('library-sort').value = getSavedSort('ns2_library_sort', 'name_asc');
+
   $('store-search').addEventListener('input', renderStore);
   $('store-filter-status').addEventListener('change', renderStore);
+  $('store-sort').addEventListener('change', (e) => {
+    saveSort('ns2_store_sort', e.target.value);
+    renderStore();
+  });
+  $('library-sort').addEventListener('change', (e) => {
+    saveSort('ns2_library_sort', e.target.value);
+    renderLibrary();
+  });
   $('btn-refresh-store').addEventListener('click', refreshStore);
   $('btn-self-update').addEventListener('click', async () => {
     const btn = $('btn-self-update');

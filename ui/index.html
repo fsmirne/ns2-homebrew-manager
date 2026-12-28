@@ -46,6 +46,12 @@
             <option value="updates">Updates Available</option>
             <option value="not_installed">Not Installed</option>
           </select>
+          <select id="store-sort" class="select" aria-label="Sort store apps">
+            <option value="name_asc">Sort: Name (A–Z)</option>
+            <option value="name_desc">Sort: Name (Z–A)</option>
+            <option value="updated_desc">Sort: Last Updated (Newest)</option>
+            <option value="updated_asc">Sort: Last Updated (Oldest)</option>
+          </select>
         </div>
         <div class="category-pills" id="category-pills"></div>
         <div id="catalog-banner" class="banner hidden"></div>
@@ -59,10 +65,18 @@
             <h2>Managed PC Library</h2>
             <p class="muted">Files staged here mirror your Nintendo Switch 2 microSD layout (<code>switch/</code>, <code>kaihen/</code>, etc.).</p>
           </div>
-          <label class="btn btn-primary upload-label">
-            Import .nro / .zip
-            <input type="file" id="upload-input" accept=".nro,.zip,.ovl" hidden />
-          </label>
+          <div class="panel-header-actions">
+            <select id="library-sort" class="select" aria-label="Sort library apps">
+              <option value="name_asc">Sort: Name (A–Z)</option>
+              <option value="name_desc">Sort: Name (Z–A)</option>
+              <option value="updated_desc">Sort: Last Updated (Newest)</option>
+              <option value="updated_asc">Sort: Last Updated (Oldest)</option>
+            </select>
+            <label class="btn btn-primary upload-label">
+              Import .nro / .zip
+              <input type="file" id="upload-input" accept=".nro,.zip,.ovl" hidden />
+            </label>
+          </div>
         </div>
         <div id="dropzone" class="dropzone">
           Drag &amp; drop any <strong>.nro</strong>, <strong>.zip</strong>, or <strong>.ovl</strong> here to import into your Switch 2 library

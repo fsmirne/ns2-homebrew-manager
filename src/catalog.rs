@@ -41,6 +41,7 @@ pub async fn fetch_all_catalogs(
                 for mut app in cat.apps {
                     app.source_id = src.id.clone();
                     app.source_name = src_name.clone();
+                    normalize_category(&mut app);
                     if let Some(&idx) = seen_ids.get(&app.id) {
                         merged[idx] = app;
                     } else {
@@ -68,6 +69,7 @@ pub async fn fetch_all_catalogs(
                 } else {
                     bundled.name.clone()
                 };
+                normalize_category(&mut app);
                 merged.push(app);
             }
         }
@@ -132,19 +134,50 @@ fn parse_catalog_json(text: &str) -> Result<CatalogFile> {
 pub fn load_cached_or_bundled_catalog(library_dir: &Path) -> CatalogFile {
     let cache_path = library_dir.join("catalog_cache.json");
     if let Ok(raw) = fs::read_to_string(&cache_path) {
-        if let Ok(cat) = serde_json::from_str::<CatalogFile>(&raw) {
+        if let Ok(mut cat) = serde_json::from_str::<CatalogFile>(&raw) {
             if !cat.apps.is_empty() {
+                for app in &mut cat.apps {
+                    normalize_category(app);
+                }
                 return cat;
             }
         }
     }
-    serde_json::from_str::<CatalogFile>(BUNDLED_CATALOG_JSON).unwrap_or(CatalogFile {
+    let mut cat = serde_json::from_str::<CatalogFile>(BUNDLED_CATALOG_JSON).unwrap_or(CatalogFile {
         schema_version: 1,
         name: "Switch 2 Homebrew Store".to_string(),
         description: String::new(),
         updated_at: String::new(),
         apps: Vec::new(),
-    })
+    });
+    for app in &mut cat.apps {
+        normalize_category(app);
+    }
+    cat
+}
+
+/// Separate on-console homebrew storefronts from game/.nup launchers and general tools
+/// so remote or cached catalogs consistently place stores in their own "Stores" category.
+pub fn normalize_category(app: &mut CatalogApp) {
+    let id = app.id.trim().to_ascii_lowercase();
+    if matches!(
+        id.as_str(),
+        "brewstore" | "iz2s-cheese" | "sw2-store" | "switch2homebrew-store"
+    ) {
+        app.category = "Stores".to_string();
+        return;
+    }
+
+    if app.category.eq_ignore_ascii_case("Launchers") || app.category.eq_ignore_ascii_case("Tools") {
+        let name = app.name.to_ascii_lowercase();
+        let desc = app.description.to_ascii_lowercase();
+        if name.contains("store")
+            || desc.contains("storefront")
+            || desc.contains("homebrew store")
+        {
+            app.category = "Stores".to_string();
+        }
+    }
 }
 
 pub fn enrich_catalog(apps: &[CatalogApp], state: &LibraryState) -> Vec<EnrichedCatalogApp> {
@@ -279,5 +312,67 @@ pub fn is_newer_version(
             }
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_stores_out_of_launchers() {
+        let mut cat: CatalogFile =
+            serde_json::from_str(BUNDLED_CATALOG_JSON).expect("bundled catalog should parse");
+        for app in &mut cat.apps {
+            normalize_category(app);
+        }
+
+        let by_id: HashMap<&str, &str> = cat
+            .apps
+            .iter()
+            .map(|a| (a.id.as_str(), a.category.as_str()))
+            .collect();
+
+        assert_eq!(by_id.get("brewstore"), Some(&"Stores"));
+        assert_eq!(by_id.get("iz2s-cheese"), Some(&"Stores"));
+        assert_eq!(by_id.get("sw2-store"), Some(&"Stores"));
+        assert_eq!(by_id.get("switch2homebrew-store"), Some(&"Stores"));
+
+        assert_eq!(by_id.get("n-launcher"), Some(&"Launchers"));
+        assert_eq!(by_id.get("nx2-flow"), Some(&"Launchers"));
+        assert_eq!(by_id.get("nx2-brerun"), Some(&"Launchers"));
+        assert_eq!(by_id.get("seedswap"), Some(&"Launchers"));
+        assert_eq!(by_id.get("sphaira"), Some(&"Launchers"));
+    }
+
+    #[test]
+    fn normalizes_remote_launchers_categorized_stores() {
+        let mut brewstore = CatalogApp {
+            id: "brewstore".to_string(),
+            name: "Brewstore".to_string(),
+            filename: "brewstore.nro".to_string(),
+            url: String::new(),
+            version: "1.6.2".to_string(),
+            last_update: "2026-12-15".to_string(),
+            category: "Launchers".to_string(),
+            author: String::new(),
+            description: "Browse and download homebrew from configured repositories.".to_string(),
+            install_type: "zip_auto".to_string(),
+            install_dir: String::new(),
+            exclusive_group: String::new(),
+            fork_group: String::new(),
+            is_fork: false,
+            is_prerelease: false,
+            upstream_repo: String::new(),
+            size: 0,
+            checksum: String::new(),
+            icon_url: String::new(),
+            source: String::new(),
+            release_notes: String::new(),
+            source_id: String::new(),
+            source_name: String::new(),
+        };
+        normalize_category(&mut brewstore);
+        assert_eq!(brewstore.category, "Stores");
     }
 }
