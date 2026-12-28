@@ -15,14 +15,14 @@ use axum::{
     routing::{get, post},
     Router,
 };
-use futures_util::stream::Stream;
+use futures_util::stream::{self, Stream};
 use serde::Deserialize;
 use serde_json::json;
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::{broadcast, Mutex, RwLock};
-use tokio_stream::{wrappers::BroadcastStream, StreamExt as _};
+use std::time::Duration;
+use tokio::sync::{broadcast, watch, Mutex, RwLock};
 
 const UI_HTML: &str = include_str!("../ui/index.html");
 const UI_CSS: &str = include_str!("../ui/style.css");
@@ -38,6 +38,8 @@ pub struct SharedState {
     pub self_update_lock: Mutex<()>,
     pub client: reqwest::Client,
     pub events_tx: broadcast::Sender<ProgressEvent>,
+    pub shutdown_tx: watch::Sender<bool>,
+    pub restart_target: Mutex<Option<PathBuf>>,
 }
 
 pub fn build_router(state: Arc<SharedState>) -> Router {
@@ -60,6 +62,7 @@ pub fn build_router(state: Arc<SharedState>) -> Router {
         .route("/api/sync/mtp", post(api_sync_mtp))
         .route("/api/config", get(api_get_config).post(api_save_config))
         .route("/api/self-update", post(api_self_update))
+        .route("/api/restart", post(api_restart))
         .route("/api/events", get(api_events))
         .with_state(state)
 }
@@ -435,6 +438,20 @@ async fn api_save_config(
     Ok(Json(new_cfg))
 }
 
+async fn schedule_restart(st: &Arc<SharedState>, exe_override: Option<PathBuf>) -> Result<(), String> {
+    let exe_path = match exe_override {
+        Some(p) => p,
+        None => self_update::resolve_current_exe_for_restart().map_err(|e| e.to_string())?,
+    };
+    *st.restart_target.lock().await = Some(exe_path);
+    let shutdown_tx = st.shutdown_tx.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let _ = shutdown_tx.send(true);
+    });
+    Ok(())
+}
+
 async fn api_self_update(
     State(st): State<Arc<SharedState>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
@@ -448,19 +465,25 @@ async fn api_self_update(
     {
         let current = st.self_update.read().await;
         if current.staged {
+            let info = current.clone();
+            drop(current);
+            let restarting = schedule_restart(&st, None).await.is_ok();
             return Ok(Json(json!({
                 "ok": true,
+                "restarting": restarting,
                 "restart_required": true,
-                "self_update": *current,
+                "self_update": info,
             })));
         }
     }
 
     match self_update::perform_self_update(&st.client, &st.events_tx).await {
-        Ok(info) => {
+        Ok((info, exe_path)) => {
             *st.self_update.write().await = info.clone();
+            let restarting = schedule_restart(&st, Some(exe_path)).await.is_ok();
             Ok(Json(json!({
                 "ok": true,
+                "restarting": restarting,
                 "restart_required": true,
                 "self_update": info,
             })))
@@ -472,16 +495,49 @@ async fn api_self_update(
     }
 }
 
+async fn api_restart(
+    State(st): State<Arc<SharedState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    schedule_restart(&st, None).await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e })),
+        )
+    })?;
+    Ok(Json(json!({
+        "ok": true,
+        "restarting": true,
+    })))
+}
+
 async fn api_events(
     State(st): State<Arc<SharedState>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let rx = st.events_tx.subscribe();
-    let stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
-        Ok(ev) => {
-            let data = serde_json::to_string(&ev).unwrap_or_default();
-            Some(Ok(Event::default().data(data)))
+    let shutdown_rx = st.shutdown_tx.subscribe();
+    let stream = stream::unfold((rx, shutdown_rx), |(mut rx, mut shutdown_rx)| async move {
+        if *shutdown_rx.borrow() {
+            return None;
         }
-        Err(_) => None,
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        return None;
+                    }
+                }
+                msg = rx.recv() => {
+                    match msg {
+                        Ok(ev) => {
+                            let data = serde_json::to_string(&ev).unwrap_or_default();
+                            return Some((Ok(Event::default().data(data)), (rx, shutdown_rx)));
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                    }
+                }
+            }
+        }
     });
     Sse::new(stream).keep_alive(KeepAlive::default())
 }

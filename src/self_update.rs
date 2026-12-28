@@ -5,9 +5,12 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
 use tokio::sync::broadcast;
 
 const GITHUB_REPO: &str = "fsmirne/ns2-homebrew-manager";
@@ -51,12 +54,75 @@ pub fn platform_asset_name() -> Option<&'static str> {
 }
 
 /// Remove any leftover `<exe>.old` file from a previous Windows self-update.
+/// Retries briefly in the background in case the previous process is still exiting.
 pub fn cleanup_old_binary() {
     if let Ok(exe) = std::env::current_exe() {
         let old = old_backup_path(&exe);
-        if old.exists() {
-            let _ = fs::remove_file(&old);
+        if old.exists() && fs::remove_file(&old).is_err() {
+            std::thread::spawn(move || {
+                for _ in 0..15 {
+                    std::thread::sleep(Duration::from_millis(200));
+                    if !old.exists() || fs::remove_file(&old).is_ok() {
+                        break;
+                    }
+                }
+            });
         }
+    }
+}
+
+/// Resolve the executable path to launch when restarting.
+/// On Windows, if the running binary was already renamed to `<exe>.old`, strip `.old`.
+pub fn resolve_current_exe_for_restart() -> Result<PathBuf> {
+    let exe = std::env::current_exe().context("Could not determine current executable path")?;
+    #[cfg(windows)]
+    {
+        let s = exe.to_string_lossy();
+        if let Some(stripped) = s.strip_suffix(".old") {
+            let candidate = PathBuf::from(stripped);
+            if candidate.exists() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Ok(exe)
+}
+
+fn build_restart_args<I, S>(orig_args: I) -> Vec<OsString>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString>,
+{
+    let mut args: Vec<OsString> = orig_args.into_iter().map(Into::into).collect();
+    if !args.iter().any(|a| a == "--no-browser") {
+        args.push(OsString::from("--no-browser"));
+    }
+    args
+}
+
+/// Launch the newly installed binary with the same CLI arguments plus `--no-browser`.
+/// Must be called after the HTTP listener has been dropped so the port is free.
+pub fn spawn_replacement(exe_path: &Path) -> Result<()> {
+    let args = build_restart_args(std::env::args_os().skip(1));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = Command::new(exe_path).args(&args).exec();
+        Err(anyhow!(
+            "Failed to exec updated binary {}: {}",
+            exe_path.display(),
+            err
+        ))
+    }
+
+    #[cfg(windows)]
+    {
+        Command::new(exe_path)
+            .args(&args)
+            .spawn()
+            .with_context(|| format!("Failed to spawn updated binary {}", exe_path.display()))?;
+        Ok(())
     }
 }
 
@@ -149,7 +215,7 @@ pub fn find_checksum_in_manifest(text: &str, filename: &str) -> Option<String> {
 pub async fn perform_self_update(
     client: &reqwest::Client,
     tx: &broadcast::Sender<ProgressEvent>,
-) -> Result<SelfUpdateInfo> {
+) -> Result<(SelfUpdateInfo, PathBuf)> {
     let asset_name = platform_asset_name()
         .ok_or_else(|| anyhow!("Self-update is not supported on this platform"))?;
 
@@ -268,15 +334,18 @@ pub async fn perform_self_update(
         tx,
         "self_update_done",
         format!(
-            "Updated NS2 Homebrew Manager to {}. Restart the app to apply.",
+            "Updated NS2 Homebrew Manager to {}. Restarting...",
             tag
         ),
     );
 
-    Ok(SelfUpdateInfo {
-        staged: true,
-        ..info
-    })
+    Ok((
+        SelfUpdateInfo {
+            staged: true,
+            ..info
+        },
+        exe_path,
+    ))
 }
 
 fn replace_executable(new_tmp: &Path, exe_path: &Path) -> Result<()> {
@@ -333,6 +402,29 @@ fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *./ns2-hbmgr-li
         assert_eq!(
             find_checksum_in_manifest(manifest, "ns2-hbmgr-macos-arm64"),
             None
+        );
+    }
+
+    #[test]
+    fn restart_args_append_no_browser_once() {
+        let args = build_restart_args(["--port", "9000"]);
+        assert_eq!(
+            args,
+            vec![
+                OsString::from("--port"),
+                OsString::from("9000"),
+                OsString::from("--no-browser"),
+            ]
+        );
+
+        let already = build_restart_args(["--no-browser", "--port", "9000"]);
+        assert_eq!(
+            already,
+            vec![
+                OsString::from("--no-browser"),
+                OsString::from("--port"),
+                OsString::from("9000"),
+            ]
         );
     }
 }

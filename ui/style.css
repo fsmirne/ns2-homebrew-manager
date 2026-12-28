@@ -240,9 +240,8 @@ h3 { margin: 0; font-size: 1rem; }
   background: rgba(0, 210, 255, 0.14);
   color: var(--cyan);
   border-color: rgba(0, 210, 255, 0.45);
-  opacity: 1;
-  cursor: default;
 }
+.btn-self-update.staged:hover:not(:disabled) { background: rgba(0, 210, 255, 0.24); }
 .btn-danger { background: rgba(255, 75, 92, 0.14); color: var(--coral); border-color: rgba(255, 75, 92, 0.4); }
 .btn-ghost { background: var(--surface-2); color: var(--text); border-color: var(--border); }
 .btn-ghost:hover:not(:disabled) { border-color: var(--cyan); }

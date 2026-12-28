@@ -5,6 +5,8 @@ const state = {
   selectedCategory: 'All',
   selectedVariants: {},
   mtpDevices: [],
+  currentVersion: '',
+  eventSource: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -105,7 +107,11 @@ function initTabs() {
 }
 
 function initSSE() {
+  if (state.eventSource) {
+    try { state.eventSource.close(); } catch (_) {}
+  }
   const es = new EventSource('/api/events');
+  state.eventSource = es;
   es.onmessage = (ev) => {
     try {
       const data = JSON.parse(ev.data);
@@ -127,6 +133,7 @@ function initSSE() {
 
 async function loadStatus() {
   const s = await api('/api/status');
+  state.currentVersion = s.version || '';
   const modeLabel = s.direct_sd_mode ? 'Direct SD Mode' : 'PC Library';
   $('status-path').textContent = `v${s.version} • ${modeLabel}: ${s.active_sd_root}`;
   $('stat-installed').textContent = `${s.installed_count} Installed`;
@@ -134,17 +141,22 @@ async function loadStatus() {
   const selfUpdBtn = $('btn-self-update');
   const su = s.self_update;
   if (su && su.staged) {
-    selfUpdBtn.textContent = `Restart to apply ${su.latest_version}`;
-    selfUpdBtn.title = `NS2 Homebrew Manager ${su.latest_version} is installed — restart the app to apply`;
+    selfUpdBtn.textContent = `Restart Manager (${su.latest_version})`;
+    selfUpdBtn.title = `NS2 Homebrew Manager ${su.latest_version} is installed — click to restart now`;
+    selfUpdBtn.dataset.staged = '1';
+    selfUpdBtn.dataset.latestVersion = su.latest_version || '';
     selfUpdBtn.classList.remove('hidden');
     selfUpdBtn.classList.add('staged');
-    selfUpdBtn.disabled = true;
+    selfUpdBtn.disabled = false;
   } else if (su && su.available) {
     selfUpdBtn.textContent = `Update Manager (${su.latest_version})`;
-    selfUpdBtn.title = `Click to update NS2 Homebrew Manager from v${s.version} to ${su.latest_version}`;
+    selfUpdBtn.title = `Click to update NS2 Homebrew Manager from v${s.version} to ${su.latest_version} and restart`;
+    selfUpdBtn.dataset.staged = '0';
+    selfUpdBtn.dataset.latestVersion = su.latest_version || '';
     selfUpdBtn.classList.remove('hidden', 'staged');
     selfUpdBtn.disabled = false;
   } else {
+    selfUpdBtn.dataset.staged = '0';
     selfUpdBtn.classList.add('hidden');
   }
 
@@ -667,6 +679,42 @@ async function refreshStore() {
   }
 }
 
+async function waitForRestart(prevVersion, targetVersion) {
+  const btn = $('btn-self-update');
+  btn.disabled = true;
+  btn.textContent = `Restarting into ${targetVersion}...`;
+  if (state.eventSource) {
+    try { state.eventSource.close(); } catch (_) {}
+    state.eventSource = null;
+  }
+
+  let sawDisconnect = false;
+  for (let i = 0; i < 60; i++) {
+    await new Promise((r) => setTimeout(r, 500));
+    try {
+      const res = await fetch('/api/status', { cache: 'no-store' });
+      if (!res.ok) {
+        sawDisconnect = true;
+        continue;
+      }
+      const s = await res.json();
+      const versionChanged = prevVersion && s.version && s.version !== prevVersion;
+      if (versionChanged || (sawDisconnect && !(s.self_update && s.self_update.staged))) {
+        window.location.reload();
+        return;
+      }
+    } catch (_) {
+      sawDisconnect = true;
+    }
+  }
+
+  toast(`Restart timed out — please restart NS2 Homebrew Manager manually to finish applying ${targetVersion}`, true);
+  btn.disabled = false;
+  btn.dataset.staged = '1';
+  btn.classList.add('staged');
+  btn.textContent = `Restart Manager (${targetVersion})`;
+}
+
 async function refreshAll() {
   await Promise.all([loadStatus(), loadCatalog(), loadLibrary()]);
 }
@@ -692,13 +740,27 @@ window.addEventListener('DOMContentLoaded', async () => {
   $('btn-self-update').addEventListener('click', async () => {
     const btn = $('btn-self-update');
     const prev = btn.textContent;
+    const prevVersion = state.currentVersion;
+    const isStaged = btn.dataset.staged === '1';
     btn.disabled = true;
-    btn.textContent = 'Updating Manager...';
+    btn.textContent = isStaged ? 'Restarting...' : 'Updating Manager...';
     try {
-      const res = await api('/api/self-update', { method: 'POST' });
-      const ver = (res.self_update && res.self_update.latest_version) || 'new version';
-      toast(`Updated to ${ver} — restart NS2 Homebrew Manager to apply`);
-      await loadStatus();
+      if (isStaged) {
+        const ver = btn.dataset.latestVersion || 'new version';
+        await api('/api/restart', { method: 'POST' });
+        toast(`Restarting NS2 Homebrew Manager...`);
+        await waitForRestart(prevVersion, ver);
+      } else {
+        const res = await api('/api/self-update', { method: 'POST' });
+        const ver = (res.self_update && res.self_update.latest_version) || 'new version';
+        if (res.restarting) {
+          toast(`Updated to ${ver} — restarting NS2 Homebrew Manager...`);
+          await waitForRestart(prevVersion, ver);
+        } else {
+          toast(`Updated to ${ver} — click Restart Manager to apply`);
+          await loadStatus();
+        }
+      }
     } catch (e) {
       toast(e.message, true);
       btn.disabled = false;

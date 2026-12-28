@@ -9,10 +9,12 @@ mod sync_sd;
 
 use anyhow::Result;
 use clap::Parser;
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::{broadcast, Mutex, RwLock};
+use std::time::Duration;
+use tokio::sync::{broadcast, watch, Mutex, RwLock};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
@@ -76,6 +78,7 @@ async fn main() -> Result<()> {
         .timeout(std::time::Duration::from_secs(120))
         .build()?;
     let (events_tx, _) = broadcast::channel(256);
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
     let state = Arc::new(api::SharedState {
         library_dir: library_dir.clone(),
@@ -90,6 +93,8 @@ async fn main() -> Result<()> {
         self_update_lock: Mutex::new(()),
         client,
         events_tx,
+        shutdown_tx,
+        restart_target: Mutex::new(None),
     });
 
     // Background refresh of remote store catalogs on startup
@@ -124,6 +129,7 @@ async fn main() -> Result<()> {
         }
     });
 
+    let post_state = Arc::clone(&state);
     let app = api::build_router(state);
     let addr = SocketAddr::from(([127, 0, 0, 1], cli.port));
     let url = format!("http://127.0.0.1:{}", cli.port);
@@ -131,11 +137,42 @@ async fn main() -> Result<()> {
     tracing::info!("NS2 Homebrew Manager running at {}", url);
     tracing::info!("Library directory: {}", library_dir.display());
 
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let listener = bind_with_retry(addr).await?;
     if auto_open {
         let _ = open::that(&url);
     }
 
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            while !*shutdown_rx.borrow() {
+                if shutdown_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await?;
+
+    if let Some(exe_path) = post_state.restart_target.lock().await.take() {
+        tracing::info!("Restarting NS2 Homebrew Manager from {}", exe_path.display());
+        self_update::spawn_replacement(&exe_path)?;
+    }
+
     Ok(())
+}
+
+async fn bind_with_retry(addr: SocketAddr) -> Result<tokio::net::TcpListener> {
+    let mut last_err = None;
+    for attempt in 0..35 {
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(listener) => return Ok(listener),
+            Err(e) if e.kind() == ErrorKind::AddrInUse && attempt < 34 => {
+                last_err = Some(e);
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(last_err
+        .map(Into::into)
+        .unwrap_or_else(|| anyhow::anyhow!("Failed to bind {}", addr)))
 }
