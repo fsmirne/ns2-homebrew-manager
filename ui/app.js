@@ -807,6 +807,30 @@ window.addEventListener('DOMContentLoaded', async () => {
   $('btn-mtp-preview').addEventListener('click', () => runMtpSync(true));
   $('btn-mtp-sync').addEventListener('click', () => runMtpSync(false));
 
+  $('btn-copy-log').addEventListener('click', async () => {
+    const text = $('activity-log').textContent || '';
+    const btn = $('btn-copy-log');
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      toast('Activity log copied to clipboard');
+      const prev = btn.textContent;
+      btn.textContent = 'Copied!';
+      setTimeout(() => { btn.textContent = prev; }, 1500);
+    } catch (e) {
+      toast(`Failed to copy log: ${e.message}`, 'error');
+    }
+  });
   $('btn-clear-log').addEventListener('click', () => { $('activity-log').textContent = 'Ready.'; });
   $('btn-save-settings').addEventListener('click', saveConfig);
   $('btn-add-source').addEventListener('click', addSource);
