@@ -91,6 +91,20 @@ pub struct CatalogApp {
     pub source_id: String,
     #[serde(default)]
     pub source_name: String,
+    #[serde(default)]
+    pub hpak_id: String,
+    #[serde(default)]
+    pub license: String,
+    #[serde(default)]
+    pub dependencies: HashMap<String, String>,
+    #[serde(default)]
+    pub required_deletions: Vec<String>,
+    #[serde(default)]
+    pub user_deletions: Vec<String>,
+    #[serde(default)]
+    pub screenshots: Vec<String>,
+    #[serde(default)]
+    pub video_url: String,
 }
 
 fn default_category() -> String {
@@ -134,6 +148,14 @@ pub struct InstalledApp {
     /// Relative paths inside the SD root (e.g. "switch/jksv-ns2/JKSV-NS2.nro")
     #[serde(default)]
     pub files: Vec<String>,
+    #[serde(default)]
+    pub hpak_id: String,
+    #[serde(default)]
+    pub dependencies: HashMap<String, String>,
+    #[serde(default)]
+    pub required_deletions: Vec<String>,
+    #[serde(default)]
+    pub user_deletions: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

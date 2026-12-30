@@ -195,6 +195,16 @@ pub async fn install_catalog_app(
             state.deleted_files.push(old_rel.clone());
         }
     }
+    // Apply hpak required_deletions safely (excluding newly installed or still-owned files)
+    let mut protected_owned = other_owned.clone();
+    protected_owned.extend(new_set.iter().cloned());
+    apply_safe_deletions(
+        sd_root,
+        &app.required_deletions,
+        &protected_owned,
+        &mut state.deleted_files,
+    );
+
     // Remove newly installed files from deleted_files tombstone list
     state.deleted_files.retain(|f| !new_set.contains(f));
 
@@ -216,6 +226,10 @@ pub async fn install_catalog_app(
         is_prerelease: app.is_prerelease,
         installed_at: Utc::now().to_rfc3339(),
         files: installed_files,
+        hpak_id: app.hpak_id.clone(),
+        dependencies: app.dependencies.clone(),
+        required_deletions: app.required_deletions.clone(),
+        user_deletions: app.user_deletions.clone(),
     };
 
     state.installed.insert(app.id.clone(), record.clone());
@@ -295,6 +309,10 @@ pub fn install_local_upload(
         is_prerelease: false,
         installed_at: Utc::now().to_rfc3339(),
         files,
+        hpak_id: String::new(),
+        dependencies: std::collections::HashMap::new(),
+        required_deletions: Vec::new(),
+        user_deletions: Vec::new(),
     };
 
     state.installed.insert(id, record.clone());
@@ -303,10 +321,232 @@ pub fn install_local_upload(
     Ok(record)
 }
 
+/// Enforces hpak-compatible deletion protection rules so a misconfigured package
+/// can never delete critical Switch 2 SD card directories or system files.
+pub fn is_safe_deletion_path(rel: &str) -> bool {
+    let trimmed = rel.trim();
+    if trimmed.is_empty() || trimmed.contains('\\') || trimmed.contains(':') {
+        return false;
+    }
+    let clean = trimmed.trim_matches('/');
+    if clean.is_empty() {
+        return false;
+    }
+    let parts: Vec<String> = clean.split('/').map(|s| s.to_ascii_lowercase()).collect();
+    if parts.iter().any(|p| p.is_empty() || p == "." || p == "..") {
+        return false;
+    }
+    let lower = parts.join("/");
+    let protected_exact = [
+        "switch",
+        "config",
+        "hbmenu.nro",
+        "kaihen",
+        "kaihen/bin",
+        "kaihen/lib",
+        "kaihen/plugins",
+        "kaihen/system.json",
+        "nintendo",
+        "packages",
+        "emummc",
+        "atmosphere",
+        "bootloader",
+        "switch/hpak",
+        "switch/hpak.nro",
+    ];
+    if protected_exact.contains(&lower.as_str()) {
+        return false;
+    }
+    if parts[0] == "nintendo" || parts[0] == "packages" || parts[0] == "emummc" {
+        return false;
+    }
+    if lower.starts_with("switch/hpak/") {
+        return false;
+    }
+    if parts[0] == "kaihen" {
+        // Only allow exact files/subtrees inside kaihen/lib/ or kaihen/plugins/
+        return parts.len() >= 3 && (parts[1] == "lib" || parts[1] == "plugins");
+    }
+    true
+}
+
+fn apply_safe_deletions(
+    sd_root: &Path,
+    paths: &[String],
+    still_owned: &HashSet<String>,
+    deleted_files: &mut Vec<String>,
+) {
+    for raw in paths {
+        let rel = raw.trim().trim_matches('/').to_string();
+        if !is_safe_deletion_path(&rel) || still_owned.contains(&rel) {
+            continue;
+        }
+        let abs = sd_root.join(&rel);
+        if abs.is_file() {
+            let _ = fs::remove_file(&abs);
+            let mut cur = abs.parent();
+            while let Some(dir) = cur {
+                if dir == sd_root {
+                    break;
+                }
+                if fs::remove_dir(dir).is_err() {
+                    break;
+                }
+                cur = dir.parent();
+            }
+            if !deleted_files.contains(&rel) {
+                deleted_files.push(rel);
+            }
+        } else if abs.is_dir() {
+            let mut sub_files: Vec<PathBuf> = Vec::new();
+            for entry in walkdir::WalkDir::new(&abs).into_iter().flatten() {
+                if entry.file_type().is_file() {
+                    sub_files.push(entry.into_path());
+                }
+            }
+            for fpath in sub_files {
+                if let Ok(sub_rel) = fpath.strip_prefix(sd_root) {
+                    let unix_rel = rel_to_unix_string(sub_rel);
+                    if still_owned.contains(&unix_rel) || !is_safe_deletion_path(&unix_rel) {
+                        continue;
+                    }
+                    let _ = fs::remove_file(&fpath);
+                    if !deleted_files.contains(&unix_rel) {
+                        deleted_files.push(unix_rel);
+                    }
+                }
+            }
+            // Remove empty directories bottom-up
+            let mut dirs: Vec<PathBuf> = walkdir::WalkDir::new(&abs)
+                .into_iter()
+                .flatten()
+                .filter(|e| e.file_type().is_dir())
+                .map(|e| e.into_path())
+                .collect();
+            dirs.sort_by(|a, b| b.components().count().cmp(&a.components().count()));
+            for d in dirs {
+                if d != sd_root {
+                    let _ = fs::remove_dir(&d);
+                }
+            }
+        } else if !deleted_files.contains(&rel) && Path::new(&rel).extension().is_some() {
+            // File may exist on the Switch 2 SD card even if not present locally
+            deleted_files.push(rel);
+        }
+    }
+}
+
+fn is_dep_installed(dep_key: &str, state: &LibraryState) -> bool {
+    let needle = dep_key.trim().to_ascii_lowercase();
+    state.installed.values().any(|inst| {
+        inst.id.eq_ignore_ascii_case(&needle)
+            || (!inst.hpak_id.is_empty() && inst.hpak_id.eq_ignore_ascii_case(&needle))
+    })
+}
+
+fn find_catalog_by_dep<'a>(dep_key: &str, catalog: &'a [CatalogApp]) -> Option<&'a CatalogApp> {
+    let needle = dep_key.trim().to_ascii_lowercase();
+    catalog
+        .iter()
+        .find(|a| !a.is_prerelease && a.id.eq_ignore_ascii_case(&needle))
+        .or_else(|| {
+            catalog
+                .iter()
+                .find(|a| !a.is_prerelease && !a.hpak_id.is_empty() && a.hpak_id.eq_ignore_ascii_case(&needle))
+        })
+        .or_else(|| {
+            catalog
+                .iter()
+                .find(|a| a.id.eq_ignore_ascii_case(&needle) || a.hpak_id.eq_ignore_ascii_case(&needle))
+        })
+}
+
+/// Recursively resolves missing dependencies in topological order (dependencies first).
+pub fn resolve_missing_dependencies(
+    target: &CatalogApp,
+    catalog: &[CatalogApp],
+    state: &LibraryState,
+) -> (Vec<CatalogApp>, Vec<String>) {
+    let mut ordered: Vec<CatalogApp> = Vec::new();
+    let mut unresolved: Vec<String> = Vec::new();
+    let mut visiting: HashSet<String> = HashSet::new();
+    let mut added: HashSet<String> = HashSet::new();
+
+    fn dfs(
+        app: &CatalogApp,
+        catalog: &[CatalogApp],
+        state: &LibraryState,
+        visiting: &mut HashSet<String>,
+        added: &mut HashSet<String>,
+        ordered: &mut Vec<CatalogApp>,
+        unresolved: &mut Vec<String>,
+    ) {
+        let self_key = app.id.to_ascii_lowercase();
+        if !visiting.insert(self_key.clone()) {
+            return;
+        }
+        let mut dep_keys: Vec<&String> = app.dependencies.keys().collect();
+        dep_keys.sort();
+        for dep_key in dep_keys {
+            if is_dep_installed(dep_key, state) {
+                continue;
+            }
+            if let Some(dep_app) = find_catalog_by_dep(dep_key, catalog) {
+                let dep_id = dep_app.id.to_ascii_lowercase();
+                if !added.contains(&dep_id) && !visiting.contains(&dep_id) {
+                    dfs(dep_app, catalog, state, visiting, added, ordered, unresolved);
+                    if added.insert(dep_id) {
+                        ordered.push(dep_app.clone());
+                    }
+                }
+            } else if !unresolved.contains(dep_key) {
+                unresolved.push(dep_key.clone());
+            }
+        }
+        visiting.remove(&self_key);
+    }
+
+    dfs(
+        target,
+        catalog,
+        state,
+        &mut visiting,
+        &mut added,
+        &mut ordered,
+        &mut unresolved,
+    );
+    (ordered, unresolved)
+}
+
+/// Returns names of other installed apps that declare a dependency on `app_id`.
+pub fn find_dependents(app_id: &str, state: &LibraryState) -> Vec<String> {
+    let target_hpak = state
+        .installed
+        .get(app_id)
+        .map(|a| a.hpak_id.to_ascii_lowercase())
+        .unwrap_or_default();
+    let target_id = app_id.to_ascii_lowercase();
+    let mut dependents: Vec<String> = state
+        .installed
+        .values()
+        .filter(|other| other.id != app_id)
+        .filter(|other| {
+            other.dependencies.keys().any(|k| {
+                let kl = k.to_ascii_lowercase();
+                kl == target_id || (!target_hpak.is_empty() && kl == target_hpak)
+            })
+        })
+        .map(|other| other.name.clone())
+        .collect();
+    dependents.sort();
+    dependents
+}
+
 pub fn uninstall_app(
     library_dir: &Path,
     sd_root: &Path,
     app_id: &str,
+    delete_user_data: bool,
     tx: &broadcast::Sender<ProgressEvent>,
 ) -> Result<()> {
     let mut state = load_state(library_dir)?;
@@ -343,6 +583,21 @@ pub fn uninstall_app(
         if !state.deleted_files.contains(rel) {
             state.deleted_files.push(rel.clone());
         }
+    }
+
+    apply_safe_deletions(
+        sd_root,
+        &app.required_deletions,
+        &still_owned,
+        &mut state.deleted_files,
+    );
+    if delete_user_data {
+        apply_safe_deletions(
+            sd_root,
+            &app.user_deletions,
+            &still_owned,
+            &mut state.deleted_files,
+        );
     }
 
     save_state(library_dir, &state)?;
@@ -892,5 +1147,73 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn protected_deletion_paths_are_blocked() {
+        assert!(!is_safe_deletion_path(""));
+        assert!(!is_safe_deletion_path(".."));
+        assert!(!is_safe_deletion_path("switch/../Nintendo"));
+        assert!(!is_safe_deletion_path("Nintendo"));
+        assert!(!is_safe_deletion_path("Nintendo/Contents/registered"));
+        assert!(!is_safe_deletion_path("kaihen"));
+        assert!(!is_safe_deletion_path("kaihen/bin/bootstrap.bin"));
+        assert!(!is_safe_deletion_path("kaihen/system.json"));
+        assert!(!is_safe_deletion_path("switch"));
+        assert!(!is_safe_deletion_path("hbmenu.nro"));
+        assert!(!is_safe_deletion_path("switch/hpak.nro"));
+        assert!(!is_safe_deletion_path("packages/foo"));
+
+        assert!(is_safe_deletion_path("kaihen/lib/libdrako3d.so.1"));
+        assert!(is_safe_deletion_path("kaihen/plugins/myplugin/myplugin.nso"));
+        assert!(is_safe_deletion_path("retroarch"));
+        assert!(is_safe_deletion_path("switch/dkc2"));
+    }
+
+    #[test]
+    fn resolves_transitive_dependencies_in_order() {
+        let make_app = |id: &str, hpak_id: &str, deps: &[(&str, &str)]| CatalogApp {
+            id: id.to_string(),
+            name: id.to_string(),
+            filename: format!("{id}.nro"),
+            url: String::new(),
+            version: "1.0.0".to_string(),
+            last_update: String::new(),
+            category: "Tools".to_string(),
+            author: String::new(),
+            description: String::new(),
+            install_type: "nro".to_string(),
+            install_dir: String::new(),
+            exclusive_group: String::new(),
+            fork_group: String::new(),
+            is_fork: false,
+            is_prerelease: false,
+            upstream_repo: String::new(),
+            size: 0,
+            checksum: String::new(),
+            icon_url: String::new(),
+            source: String::new(),
+            release_notes: String::new(),
+            source_id: String::new(),
+            source_name: String::new(),
+            hpak_id: hpak_id.to_string(),
+            license: String::new(),
+            dependencies: deps.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            required_deletions: Vec::new(),
+            user_deletions: Vec::new(),
+            screenshots: Vec::new(),
+            video_url: String::new(),
+        };
+
+        let lib_a = make_app("lib-a", "liba", &[]);
+        let lib_b = make_app("lib-b", "libb", &[("liba", "1.x")]);
+        let game = make_app("game", "game", &[("libb", "1.x"), ("missing-lib", "1.0")]);
+
+        let catalog = vec![lib_a, lib_b, game.clone()];
+        let state = LibraryState::default();
+        let (ordered, unresolved) = resolve_missing_dependencies(&game, &catalog, &state);
+        let ids: Vec<String> = ordered.into_iter().map(|a| a.id).collect();
+        assert_eq!(ids, vec!["lib-a", "lib-b"]);
+        assert_eq!(unresolved, vec!["missing-lib"]);
     }
 }

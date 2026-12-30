@@ -305,6 +305,11 @@ function renderStore() {
       badgeHtml += `<span class="badge badge-variants">${groupBadge}</span>`;
     }
     if (app.size) badgeHtml += `<span class="badge">${formatBytes(app.size)}</span>`;
+    if (app.license) badgeHtml += `<span class="badge">${escapeHtml(app.license)}</span>`;
+    const depKeys = Object.keys(app.dependencies || {});
+    if (depKeys.length > 0) {
+      badgeHtml += `<span class="badge badge-deps" title="Requires: ${escapeHtml(depKeys.join(', '))}">${depKeys.length} dep${depKeys.length === 1 ? '' : 's'}</span>`;
+    }
     if (app.update_available) {
       badgeHtml += `<span class="badge badge-update">Update: ${escapeHtml(app.installed_version)} &rarr; ${escapeHtml(app.version)}</span>`;
     } else if (app.installed) {
@@ -344,6 +349,7 @@ function renderStore() {
       actionBtn = `<button class="btn btn-primary btn-sm" onclick="installApp('${escapeHtml(app.id)}', this)">Install</button>`;
     }
 
+    const detailsBtn = `<button class="btn btn-ghost btn-sm" onclick="openAppModal('${escapeHtml(app.id)}')">Details</button>`;
     const srcLink = app.source
       ? `<a class="btn btn-ghost btn-sm" href="${escapeHtml(app.source)}" target="_blank" rel="noopener">Source</a>`
       : '';
@@ -362,6 +368,7 @@ function renderStore() {
         <p class="app-desc">${escapeHtml(app.description || '')}</p>
         <div class="app-actions">
           ${actionBtn}
+          ${detailsBtn}
           ${srcLink}
         </div>
       </article>
@@ -369,32 +376,108 @@ function renderStore() {
   }).join('');
 }
 
-async function installApp(id, btn) {
-  const prev = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = 'Downloading...';
-  try {
-    await api('/api/install', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id }),
-    });
-    toast(`Installed ${id}`);
-    await refreshAll();
-  } catch (e) {
-    toast(e.message, true);
-    btn.disabled = false;
-    btn.textContent = prev;
-  }
+function isDepInstalledInState(depKey) {
+  const needle = (depKey || '').toLowerCase();
+  return (state.installed || []).some((inst) =>
+    (inst.id || '').toLowerCase() === needle || (inst.hpak_id || '').toLowerCase() === needle
+  );
 }
 
-async function uninstallApp(id, btn) {
+function openAppModal(id) {
+  const app = state.catalog.find((a) => a.id === id);
+  if (!app) return;
+  const titleWrap = $('modal-app-title-wrap');
+  titleWrap.innerHTML = `
+    <h3>${escapeHtml(app.name)} <span class="badge">${escapeHtml(app.version || 'latest')}</span></h3>
+    <div class="app-meta">by ${escapeHtml(app.author || 'Community')}${app.license ? ` &bull; ${escapeHtml(app.license)}` : ''}${app.last_update ? ` &bull; ${escapeHtml(app.last_update)}` : ''}</div>
+  `;
+
+  const sections = [];
+  if (app.description) {
+    sections.push(`<p style="margin:0;">${escapeHtml(app.description)}</p>`);
+  }
+
+  const depEntries = Object.entries(app.dependencies || {});
+  if (depEntries.length > 0) {
+    const depBadges = depEntries.map(([depKey, ver]) => {
+      const ok = isDepInstalledInState(depKey);
+      const cls = ok ? 'badge badge-dep-ok' : 'badge badge-dep-missing';
+      const status = ok ? 'Installed' : 'Will auto-install';
+      return `<span class="${cls}">${escapeHtml(depKey)}${ver ? ` (${escapeHtml(ver)})` : ''} &bull; ${status}</span>`;
+    }).join(' ');
+    sections.push(`<div><h4 class="modal-section-title">Dependencies</h4><div class="badges">${depBadges}</div></div>`);
+  }
+
+  const shots = app.screenshots || [];
+  if (shots.length > 0) {
+    const imgs = shots.map((url) =>
+      `<a href="${escapeHtml(url)}" target="_blank" rel="noopener"><img src="${escapeHtml(url)}" alt="Screenshot" loading="lazy" /></a>`
+    ).join('');
+    sections.push(`<div><h4 class="modal-section-title">Screenshots</h4><div class="screenshot-grid">${imgs}</div></div>`);
+  }
+
+  if (app.video_url) {
+    const isDirectVideo = /\.(mp4|webm|ogg)(\?.*)?$/i.test(app.video_url);
+    const videoHtml = isDirectVideo
+      ? `<video class="modal-video" controls preload="metadata" src="${escapeHtml(app.video_url)}"></video>`
+      : `<a class="btn btn-ghost btn-sm" href="${escapeHtml(app.video_url)}" target="_blank" rel="noopener">Watch Gameplay / Demo Video</a>`;
+    sections.push(`<div><h4 class="modal-section-title">Video Preview</h4>${videoHtml}</div>`);
+  }
+
+  const userDel = app.user_deletions || [];
+  if (userDel.length > 0) {
+    sections.push(`<div><h4 class="modal-section-title">User Data Paths (optional cleanup on uninstall)</h4><div class="lib-files">${userDel.map((p) => `sd:/${escapeHtml(p)}`).join(', ')}</div></div>`);
+  }
+
+  if (app.release_notes) {
+    sections.push(`<div><h4 class="modal-section-title">Release Notes &amp; Details</h4><pre class="modal-notes">${escapeHtml(app.release_notes)}</pre></div>`);
+  }
+
+  $('modal-app-body').innerHTML = sections.join('') || '<p class="muted">No additional details available.</p>';
+  $('app-modal').classList.remove('hidden');
+}
+
+function closeAppModal() {
+  $('app-modal').classList.add('hidden');
+}
+
+let pendingUninstall = null;
+
+function openUninstallModal(id, appName, dependents, userDeletions, btn) {
+  pendingUninstall = { id, btn };
+  $('uninstall-modal-title').textContent = `Uninstall ${appName}`;
+  const parts = [];
+  if (dependents.length > 0) {
+    parts.push(`<div class="warn-box"><strong>Warning:</strong> The following installed package${dependents.length === 1 ? '' : 's'} depend on this: <strong>${escapeHtml(dependents.join(', '))}</strong>.</div>`);
+  }
+  if (userDeletions.length > 0) {
+    const pathsText = userDeletions.map((p) => `<code>sd:/${escapeHtml(p)}</code>`).join(', ');
+    parts.push(`
+      <label class="checkbox-row" style="margin: 4px 0;">
+        <input type="checkbox" id="chk-delete-user-data" />
+        <span>Also delete user data / config folders (${pathsText})</span>
+      </label>
+    `);
+  }
+  if (!parts.length) {
+    parts.push(`<p style="margin:0;">Are you sure you want to uninstall <strong>${escapeHtml(appName)}</strong>?</p>`);
+  }
+  $('uninstall-modal-body').innerHTML = parts.join('');
+  $('uninstall-modal').classList.remove('hidden');
+}
+
+function closeUninstallModal() {
+  $('uninstall-modal').classList.add('hidden');
+  pendingUninstall = null;
+}
+
+async function performUninstall(id, deleteUserData, btn) {
   if (btn) btn.disabled = true;
   try {
     await api('/api/uninstall', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id }),
+      body: JSON.stringify({ id, delete_user_data: Boolean(deleteUserData) }),
     });
     toast(`Uninstalled ${id}`);
     await refreshAll();
@@ -404,9 +487,46 @@ async function uninstallApp(id, btn) {
   }
 }
 
+async function installApp(id, btn) {
+  const prev = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = 'Downloading...';
+  try {
+    const res = await api('/api/install', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, install_dependencies: true }),
+    });
+    const depMsg = (res.installed_dependencies && res.installed_dependencies.length > 0)
+      ? ` (+ deps: ${res.installed_dependencies.join(', ')})`
+      : '';
+    toast(`Installed ${id}${depMsg}`);
+    if (res.unresolved_dependencies && res.unresolved_dependencies.length > 0) {
+      toast(`Unresolved dependencies: ${res.unresolved_dependencies.join(', ')}`, true);
+    }
+    await refreshAll();
+  } catch (e) {
+    toast(e.message, true);
+    btn.disabled = false;
+    btn.textContent = prev;
+  }
+}
+
+async function uninstallApp(id, btn) {
+  const inst = (state.installed || []).find((a) => a.id === id);
+  const dependents = (state.dependents && state.dependents[id]) || [];
+  const userDeletions = (inst && inst.user_deletions) || [];
+  if (dependents.length > 0 || userDeletions.length > 0) {
+    openUninstallModal(id, inst ? inst.name : id, dependents, userDeletions, btn);
+    return;
+  }
+  await performUninstall(id, false, btn);
+}
+
 async function loadLibrary() {
   const data = await api('/api/installed');
   state.installed = data.apps || [];
+  state.dependents = data.dependents || {};
   renderLibrary();
 }
 
@@ -832,6 +952,14 @@ window.addEventListener('DOMContentLoaded', async () => {
     }
   });
   $('btn-clear-log').addEventListener('click', () => { $('activity-log').textContent = 'Ready.'; });
+  $('btn-confirm-uninstall').addEventListener('click', async () => {
+    if (!pendingUninstall) return;
+    const { id, btn } = pendingUninstall;
+    const chk = $('chk-delete-user-data');
+    const deleteUserData = chk ? chk.checked : false;
+    closeUninstallModal();
+    await performUninstall(id, deleteUserData, btn);
+  });
   $('btn-save-settings').addEventListener('click', saveConfig);
   $('btn-add-source').addEventListener('click', addSource);
 

@@ -138,26 +138,49 @@ async fn api_installed(State(st): State<Arc<SharedState>>) -> Json<serde_json::V
     let lib_state = library::load_state(&st.library_dir).unwrap_or_default();
     let mut list: Vec<_> = lib_state.installed.values().cloned().collect();
     list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    let mut dependents: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for app in &list {
+        let deps = library::find_dependents(&app.id, &lib_state);
+        if !deps.is_empty() {
+            dependents.insert(app.id.clone(), deps);
+        }
+    }
     Json(json!({
         "apps": list,
         "deleted_files": lib_state.deleted_files,
+        "dependents": dependents,
     }))
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
-struct AppIdReq {
+struct InstallReq {
     id: String,
+    #[serde(default = "default_true")]
+    install_dependencies: bool,
+}
+
+#[derive(Deserialize)]
+struct UninstallReq {
+    id: String,
+    #[serde(default)]
+    delete_user_data: bool,
 }
 
 async fn api_install(
     State(st): State<Arc<SharedState>>,
-    Json(req): Json<AppIdReq>,
+    Json(req): Json<InstallReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let app = {
+    let (app, all_apps) = {
         let apps = st.catalog_apps.read().await;
-        apps.iter().find(|a| a.id == req.id).cloned()
-    }
-    .ok_or_else(|| {
+        let found = apps.iter().find(|a| a.id == req.id).cloned();
+        (found, apps.clone())
+    };
+    let app = app.ok_or_else(|| {
         (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": format!("App '{}' not found in catalog", req.id) })),
@@ -167,10 +190,51 @@ async fn api_install(
     let cfg = st.config.read().await.clone();
     let sd_root = library::active_sd_root(&st.library_dir, &cfg);
 
+    let mut installed_deps: Vec<String> = Vec::new();
+    let mut unresolved_deps: Vec<String> = Vec::new();
+    if req.install_dependencies && !app.dependencies.is_empty() {
+        let lib_state = library::load_state(&st.library_dir).unwrap_or_default();
+        let (deps_to_install, unresolved) =
+            library::resolve_missing_dependencies(&app, &all_apps, &lib_state);
+        unresolved_deps = unresolved;
+        for dep in deps_to_install {
+            let _ = st.events_tx.send(ProgressEvent {
+                kind: "install".to_string(),
+                message: format!("Installing dependency {} for {}...", dep.name, app.name),
+                current: None,
+                total: None,
+            });
+            match library::install_catalog_app(
+                &st.client,
+                &st.library_dir,
+                &sd_root,
+                &dep,
+                &st.events_tx,
+            )
+            .await
+            {
+                Ok(rec) => installed_deps.push(rec.name),
+                Err(e) => {
+                    return Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({
+                            "error": format!("Failed to install dependency {}: {}", dep.name, e)
+                        })),
+                    ));
+                }
+            }
+        }
+    }
+
     match library::install_catalog_app(&st.client, &st.library_dir, &sd_root, &app, &st.events_tx)
         .await
     {
-        Ok(installed) => Ok(Json(json!({ "ok": true, "app": installed }))),
+        Ok(installed) => Ok(Json(json!({
+            "ok": true,
+            "app": installed,
+            "installed_dependencies": installed_deps,
+            "unresolved_dependencies": unresolved_deps,
+        }))),
         Err(e) => Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e.to_string() })),
@@ -219,12 +283,18 @@ async fn api_update_all(
 
 async fn api_uninstall(
     State(st): State<Arc<SharedState>>,
-    Json(req): Json<AppIdReq>,
+    Json(req): Json<UninstallReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let cfg = st.config.read().await.clone();
     let sd_root = library::active_sd_root(&st.library_dir, &cfg);
 
-    match library::uninstall_app(&st.library_dir, &sd_root, &req.id, &st.events_tx) {
+    match library::uninstall_app(
+        &st.library_dir,
+        &sd_root,
+        &req.id,
+        req.delete_user_data,
+        &st.events_tx,
+    ) {
         Ok(()) => Ok(Json(json!({ "ok": true }))),
         Err(e) => Err((
             StatusCode::BAD_REQUEST,

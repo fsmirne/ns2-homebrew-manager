@@ -130,7 +130,200 @@ async fn fetch_single_source(
     }
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct HpakRepoFile {
+    #[serde(default)]
+    name: String,
+    packages: Vec<HpakPackage>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct HpakPackage {
+    name: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    author: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    details: String,
+    #[serde(default)]
+    license: String,
+    #[serde(default)]
+    changelog: String,
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    file: String,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    source: String,
+    #[serde(default)]
+    direct_url: String,
+    #[serde(default)]
+    sha256: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default, alias = "UpdateDateTime", alias = "updated")]
+    updated: String,
+    #[serde(default)]
+    icon: String,
+    #[serde(default)]
+    dependencies: HashMap<String, String>,
+    #[serde(default, alias = "requiredDeletion")]
+    required_deletion: Vec<String>,
+    #[serde(default, alias = "userDeletion")]
+    user_deletion: Vec<String>,
+    #[serde(default)]
+    screenshots: Vec<String>,
+    #[serde(default, alias = "video")]
+    video_url: String,
+}
+
+fn normalize_hpak_sd_path(raw: &str) -> Option<String> {
+    let mut s = raw.trim().replace('\\', "/");
+    for prefix in ["sdmc:", "SDMC:", "sd:", "SD:"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.to_string();
+            break;
+        }
+    }
+    let trimmed = s.trim_matches('/');
+    if trimmed.is_empty() || trimmed.split('/').any(|part| part == "..") {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn parse_hpak_date(raw: &str) -> String {
+    let s = raw.trim();
+    // DD/MM/YYYY ...
+    if s.len() >= 10 && &s[2..3] == "/" && &s[5..6] == "/" {
+        return format!("{}-{}-{}", &s[6..10], &s[3..5], &s[0..2]);
+    }
+    if s.len() >= 10 && &s[4..5] == "-" && &s[7..8] == "-" {
+        return s[..10].to_string();
+    }
+    String::new()
+}
+
 fn parse_catalog_json(text: &str) -> Result<CatalogFile> {
+    // 1. Check if this is an hpak repo.json (`{"packages": [...]}`)
+    if let Ok(hpak) = serde_json::from_str::<HpakRepoFile>(text) {
+        let mut apps = Vec::new();
+        for pkg in hpak.packages {
+            let dl_url = if !pkg.source.trim().is_empty() {
+                pkg.source.trim().to_string()
+            } else {
+                pkg.direct_url.trim().to_string()
+            };
+            let filename = pkg.file.trim().to_string();
+            if dl_url.is_empty() || filename.is_empty() {
+                continue;
+            }
+            let lower_file = filename.to_ascii_lowercase();
+            let install_type = if lower_file.ends_with(".zip") {
+                "zip_sd_root"
+            } else if lower_file.ends_with(".nro") {
+                "nro"
+            } else {
+                "file"
+            }
+            .to_string();
+            let install_dir = normalize_hpak_sd_path(&pkg.path).unwrap_or_default();
+            let required_deletions = pkg
+                .required_deletion
+                .iter()
+                .filter_map(|p| normalize_hpak_sd_path(p))
+                .collect();
+            let user_deletions = pkg
+                .user_deletion
+                .iter()
+                .filter_map(|p| normalize_hpak_sd_path(p))
+                .collect();
+            let mut notes = String::new();
+            if !pkg.details.trim().is_empty() {
+                notes.push_str(pkg.details.trim());
+            }
+            if !pkg.changelog.trim().is_empty() && pkg.changelog.trim() != "N/A" {
+                if !notes.is_empty() {
+                    notes.push_str("\n\n");
+                }
+                notes.push_str(pkg.changelog.trim());
+            }
+            let id = pkg
+                .name
+                .trim()
+                .to_ascii_lowercase()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect::<String>()
+                .trim_matches('-')
+                .to_string();
+            apps.push(CatalogApp {
+                id: if id.is_empty() { pkg.name.clone() } else { id },
+                name: if pkg.title.trim().is_empty() {
+                    pkg.name.clone()
+                } else {
+                    pkg.title.trim().to_string()
+                },
+                filename,
+                url: dl_url.clone(),
+                version: pkg.version.trim().to_string(),
+                last_update: parse_hpak_date(&pkg.updated),
+                category: if pkg.category.trim().is_empty() {
+                    "Tools".to_string()
+                } else {
+                    pkg.category.trim().to_string()
+                },
+                author: pkg.author.trim().to_string(),
+                description: pkg.description.trim().to_string(),
+                install_type,
+                install_dir,
+                exclusive_group: String::new(),
+                fork_group: String::new(),
+                is_fork: false,
+                is_prerelease: false,
+                upstream_repo: String::new(),
+                size: pkg.size,
+                checksum: pkg.sha256.trim().to_ascii_lowercase(),
+                icon_url: pkg.icon.trim().to_string(),
+                source: if pkg.url.trim().is_empty() {
+                    dl_url
+                } else {
+                    pkg.url.trim().to_string()
+                },
+                release_notes: notes,
+                source_id: String::new(),
+                source_name: String::new(),
+                hpak_id: pkg.name.trim().to_string(),
+                license: pkg.license.trim().to_string(),
+                dependencies: pkg.dependencies,
+                required_deletions,
+                user_deletions,
+                screenshots: pkg.screenshots,
+                video_url: pkg.video_url.trim().to_string(),
+            });
+        }
+        return Ok(CatalogFile {
+            schema_version: 1,
+            name: if hpak.name.trim().is_empty() {
+                "hpak Repository".to_string()
+            } else {
+                hpak.name.trim().to_string()
+            },
+            description: String::new(),
+            updated_at: String::new(),
+            apps,
+        });
+    }
+
     if let Ok(cat) = serde_json::from_str::<CatalogFile>(text) {
         return Ok(cat);
     }
@@ -385,9 +578,56 @@ mod tests {
             release_notes: String::new(),
             source_id: String::new(),
             source_name: String::new(),
+            hpak_id: String::new(),
+            license: String::new(),
+            dependencies: HashMap::new(),
+            required_deletions: Vec::new(),
+            user_deletions: Vec::new(),
+            screenshots: Vec::new(),
+            video_url: String::new(),
         };
         normalize_category(&mut brewstore);
         assert_eq!(brewstore.category, "Stores");
+    }
+
+    #[test]
+    fn parses_hpak_repo_json() {
+        let raw = r#"{
+            "name": "Ouncebrew Community",
+            "packages": [
+                {
+                    "name": "dkc2recomp-nx",
+                    "title": "DKC2 Recomp",
+                    "author": "Community",
+                    "description": "DKC2 port",
+                    "license": "MIT",
+                    "category": "Games",
+                    "url": "https://github.com/example/dkc2",
+                    "version": "1.0.0",
+                    "file": "dkc2.nro",
+                    "path": "sdmc:/switch/dkc2/",
+                    "source": "https://github.com/example/dkc2/releases/download/v1.0.0/dkc2.nro",
+                    "sha256": "ABCDEF",
+                    "size": 1234,
+                    "UpdateDateTime": "25/11/2026 12:00",
+                    "dependencies": { "sdl3": "3.4.x.x" },
+                    "requiredDeletion": ["sdmc:/kaihen/lib/old.so"],
+                    "userDeletion": ["sdmc:/switch/dkc2/"]
+                }
+            ]
+        }"#;
+        let cat = parse_catalog_json(raw).unwrap();
+        assert_eq!(cat.name, "Ouncebrew Community");
+        assert_eq!(cat.apps.len(), 1);
+        let app = &cat.apps[0];
+        assert_eq!(app.id, "dkc2recomp-nx");
+        assert_eq!(app.hpak_id, "dkc2recomp-nx");
+        assert_eq!(app.install_dir, "switch/dkc2");
+        assert_eq!(app.last_update, "2026-11-25");
+        assert_eq!(app.checksum, "abcdef");
+        assert_eq!(app.dependencies.get("sdl3").map(|s| s.as_str()), Some("3.4.x.x"));
+        assert_eq!(app.required_deletions, vec!["kaihen/lib/old.so"]);
+        assert_eq!(app.user_deletions, vec!["switch/dkc2"]);
     }
 
     #[test]
