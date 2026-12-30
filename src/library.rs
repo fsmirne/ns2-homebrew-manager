@@ -580,6 +580,33 @@ fn install_artifact_to_sd(
             }
         }
 
+        // Detect kaiHEN archives where `bootstrap.bin` sits at the zip root (outside `sdcard/`)
+        // instead of `sdcard/kaihen/bin/bootstrap.bin` (e.g. official kaiHEN 1.0.0).
+        let mut has_kaihen_dir = false;
+        let mut has_kaihen_bootstrap = false;
+        for p in &all_paths {
+            let effective = if let Some(ref req) = required_prefix {
+                match p.strip_prefix(req) {
+                    Ok(s) => s,
+                    Err(_) => continue,
+                }
+            } else if let Some(ref prefix) = strip_prefix {
+                p.strip_prefix(prefix).unwrap_or(p)
+            } else {
+                p.as_path()
+            };
+            let comps: Vec<String> = effective
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+                .collect();
+            if comps.first().map(|s| s.as_str()) == Some("kaihen") {
+                has_kaihen_dir = true;
+                if comps.len() == 3 && comps[1] == "bin" && comps[2] == "bootstrap.bin" {
+                    has_kaihen_bootstrap = true;
+                }
+            }
+        }
+
         let is_sd_root_clutter = |rel: &Path| -> bool {
             let Some(first) = rel.components().next() else {
                 return true;
@@ -626,11 +653,29 @@ fn install_artifact_to_sd(
                 continue;
             }
 
-            // If we found an `sdcard/` subtree, ignore everything outside it (e.g. `licenses/`)
+            // If we found an `sdcard/` subtree, ignore everything outside it (e.g. `licenses/`),
+            // except a root-level `bootstrap.bin` in kaiHEN archives that omit it from `sdcard/kaihen/bin/`.
             if let Some(ref req) = required_prefix {
                 match rel.strip_prefix(req) {
                     Ok(stripped) => rel = stripped.to_path_buf(),
-                    Err(_) => continue,
+                    Err(_) => {
+                        let parent_rel = req
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .and_then(|p| rel.strip_prefix(p).ok())
+                            .unwrap_or(rel.as_path());
+                        let is_root_bootstrap = parent_rel.components().count() == 1
+                            && parent_rel
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .map(|s| s.eq_ignore_ascii_case("bootstrap.bin"))
+                                .unwrap_or(false);
+                        if has_kaihen_dir && !has_kaihen_bootstrap && is_root_bootstrap {
+                            rel = PathBuf::from("kaihen").join("bin").join("bootstrap.bin");
+                        } else {
+                            continue;
+                        }
+                    }
                 }
             } else if let Some(ref prefix) = strip_prefix {
                 if let Ok(stripped) = rel.strip_prefix(prefix) {
@@ -639,6 +684,18 @@ fn install_artifact_to_sd(
             }
             if rel.as_os_str().is_empty() {
                 continue;
+            }
+            if has_sd_root_layout
+                && has_kaihen_dir
+                && !has_kaihen_bootstrap
+                && rel.components().count() == 1
+                && rel
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.eq_ignore_ascii_case("bootstrap.bin"))
+                    .unwrap_or(false)
+            {
+                rel = PathBuf::from("kaihen").join("bin").join("bootstrap.bin");
             }
 
             if has_sd_root_layout && is_sd_root_clutter(&rel) {
@@ -746,5 +803,94 @@ mod tests {
             resolve_install_dir("ovl-app", "test.ovl", "", ""),
             PathBuf::from("switch/.overlays")
         );
+    }
+
+    #[test]
+    fn installs_root_bootstrap_bin_for_official_kaihen_zip() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "ns2_hm_kaihen_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let zip_path = tmp.join("kaihen_1_0_0.zip");
+        {
+            let file = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+
+            zw.start_file("licenses/LICENSE", opts).unwrap();
+            zw.write_all(b"license").unwrap();
+            zw.start_file("sdcard/hbmenu.nro", opts).unwrap();
+            zw.write_all(b"hbmenu").unwrap();
+            zw.start_file("sdcard/kaihen/bin/hen/main", opts).unwrap();
+            zw.write_all(b"hen").unwrap();
+            zw.start_file("bootstrap.bin", opts).unwrap();
+            zw.write_all(b"bootstrap-1.0.0").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let sd_root = tmp.join("sd");
+        let files = install_artifact_to_sd(
+            &zip_path,
+            "kaihen_1_0_0.zip",
+            "kaihen",
+            "zip_sd_root",
+            "",
+            "",
+            &sd_root,
+        )
+        .unwrap();
+
+        assert!(files.contains(&"kaihen/bin/bootstrap.bin".to_string()));
+        assert!(files.contains(&"hbmenu.nro".to_string()));
+        assert!(files.contains(&"kaihen/bin/hen/main".to_string()));
+        assert!(!files.iter().any(|f| f == "bootstrap.bin" || f.starts_with("licenses/")));
+        assert_eq!(
+            fs::read(sd_root.join("kaihen/bin/bootstrap.bin")).unwrap(),
+            b"bootstrap-1.0.0"
+        );
+        assert!(!sd_root.join("bootstrap.bin").exists());
+
+        // When sdcard/kaihen/bin/bootstrap.bin already exists, root bootstrap.bin is ignored
+        let zip_path2 = tmp.join("kaihen_fork.zip");
+        {
+            let file = File::create(&zip_path2).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+
+            zw.start_file("sdcard/kaihen/bin/bootstrap.bin", opts).unwrap();
+            zw.write_all(b"bootstrap-sdcard").unwrap();
+            zw.start_file("bootstrap.bin", opts).unwrap();
+            zw.write_all(b"bootstrap-root").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let sd_root2 = tmp.join("sd2");
+        let files2 = install_artifact_to_sd(
+            &zip_path2,
+            "kaihen_fork.zip",
+            "kaihen-seanheuc",
+            "zip_sd_root",
+            "",
+            "",
+            &sd_root2,
+        )
+        .unwrap();
+
+        assert_eq!(
+            files2.iter().filter(|f| f.as_str() == "kaihen/bin/bootstrap.bin").count(),
+            1
+        );
+        assert_eq!(
+            fs::read(sd_root2.join("kaihen/bin/bootstrap.bin")).unwrap(),
+            b"bootstrap-sdcard"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

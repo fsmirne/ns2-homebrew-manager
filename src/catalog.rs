@@ -95,15 +95,29 @@ pub async fn fetch_all_catalogs(
     }
 }
 
+fn cache_busted_url(url: &str, ts: i64) -> String {
+    let (base, frag) = match url.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (url, None),
+    };
+    let sep = if base.contains('?') { '&' } else { '?' };
+    match frag {
+        Some(f) => format!("{base}{sep}t={ts}#{f}"),
+        None => format!("{base}{sep}t={ts}"),
+    }
+}
+
 async fn fetch_single_source(
     client: &reqwest::Client,
     url: &str,
     _library_dir: &Path,
 ) -> Result<CatalogFile> {
     if url.starts_with("http://") || url.starts_with("https://") {
+        let req_url = cache_busted_url(url, chrono::Utc::now().timestamp());
         let resp = client
-            .get(url)
+            .get(&req_url)
             .header("User-Agent", "ns2-homebrew-manager/0.1")
+            .header("Cache-Control", "no-cache")
             .send()
             .await?
             .error_for_status()?;
@@ -374,5 +388,21 @@ mod tests {
         };
         normalize_category(&mut brewstore);
         assert_eq!(brewstore.category, "Stores");
+    }
+
+    #[test]
+    fn appends_cache_buster_to_catalog_urls() {
+        assert_eq!(
+            cache_busted_url("https://raw.githubusercontent.com/fsmirne/ns2-homebrew-store/main/catalog.json", 12345),
+            "https://raw.githubusercontent.com/fsmirne/ns2-homebrew-store/main/catalog.json?t=12345"
+        );
+        assert_eq!(
+            cache_busted_url("https://example.com/catalog.json?foo=1", 12345),
+            "https://example.com/catalog.json?foo=1&t=12345"
+        );
+        assert_eq!(
+            cache_busted_url("https://example.com/catalog.json#top", 12345),
+            "https://example.com/catalog.json?t=12345#top"
+        );
     }
 }
